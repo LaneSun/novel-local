@@ -1,0 +1,22 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "allowSyntheticDefaultImports": true,
+    "esModuleInterop": true,
+    "jsx": "preserve",
+    "jsxImportSource": "solid-js",
+    "strict": true,
+    "noEmit": true,
+    "skipLibCheck": true,
+    "isolatedModules": true,
+    "lib": ["ES2022", "DOM", "DOM.Iterable"],
+    "paths": {
+      "@shared/*": ["./shared/*"],
+      "@/*": ["./web/src/*"]
+    }
+  },
+  "include": ["shared/**/*.ts", "web/src/**/*.ts", "web/src/**/*.tsx"],
+  "exclude": ["web/vendor/**", "dist/**", "node_modules/**"]
+}

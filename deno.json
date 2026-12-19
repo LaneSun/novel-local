@@ -1,0 +1,33 @@
+{
+  "name": "novel-local",
+  "version": "0.1.0",
+  "nodeModulesDir": "auto",
+  "tasks": {
+    "dev": "deno run -A scripts/dev.ts",
+    "dev:server": "deno run --watch -A server/main.ts",
+    "dev:web": "deno run -A npm:vite --host 0.0.0.0 --port 5173",
+    "build": "deno run -A npm:vite build",
+    "start": "deno run -A server/main.ts",
+    "check:server": "deno check server/main.ts shared/models.ts shared/jsonl.ts shared/prefs.ts shared/api.ts shared/sse.ts",
+    "check:web": "deno run -A npm:typescript/tsc -p tsconfig.web.json --noEmit",
+    "check": "deno task check:server && deno task check:web",
+    "test": "deno test -A tests/"
+  },
+  "imports": {
+    "@shared/": "./shared/",
+    "@std/path": "jsr:@std/path@^1.0.8",
+    "@std/fs": "jsr:@std/fs@^1.0.8",
+    "fflate": "npm:fflate@^0.8.2",
+    "linkedom": "npm:linkedom@^0.18.9",
+    "ulid": "npm:ulid@^2.3.0"
+  },
+  "compilerOptions": {
+    "strict": true,
+    "lib": ["deno.window", "dom", "dom.iterable", "esnext"]
+  },
+  "exclude": [
+    "dist",
+    "node_modules",
+    "web/vendor"
+  ]
+}

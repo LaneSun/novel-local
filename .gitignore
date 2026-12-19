@@ -1,0 +1,18 @@
+# Secrets & runtime session (NEVER commit!)
+.env
+.env.*
+.runtime/
+
+# Dependencies & build artifacts
+node_modules/
+dist/
+coverage/
+*.tsbuildinfo
+
+# Local caches & temporary files
+.cache/
+.tmp/
+*.db
+*.db-wal
+*.db-shm
+.DS_Store
