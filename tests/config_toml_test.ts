@@ -31,6 +31,8 @@ Deno.test("config_toml: format + parse round-trips every section losslessly", ()
     jsonConcurrency: 3,
     jsonRps: 1.5,
     wenkuCooldownMs: 2500,
+    disabledRemoteWebFolders: ["fw-a", "fw-b"],
+    disabledRemoteWenkuFolders: ["fk-a"],
   };
   settings.ui = {
     libraryView: "grid",
@@ -177,4 +179,72 @@ Deno.test("store: TOML-backed settings preserve [server]/[storage]/[auth] on Web
     assert.equal(reparsed.appSettings.readerPrefs.fontSize, 20);
     assert.equal(reparsed.appSettings.readerPrefsUpdatedAt, 1000);
   });
+});
+
+Deno.test("config_toml: sync concurrency/rps max values, disabled folders, and clamping", () => {
+  const settings = createDefaultAppSettings();
+  settings.sync = {
+    autoSyncEnabled: true,
+    autoSyncIntervalHours: 48,
+    jsonConcurrency: 8,
+    jsonRps: 16,
+    wenkuCooldownMs: 4000,
+    disabledRemoteWebFolders: ["remote-web-1", "remote-web-2"],
+    disabledRemoteWenkuFolders: ["remote-wenku-1"],
+  };
+  const tomlText = formatConfigToml(DEFAULT_SERVER_TOML_SECTIONS, settings);
+  assert.ok(tomlText.includes("json_concurrency = 8"));
+  assert.ok(tomlText.includes("json_rps = 16"));
+  assert.ok(
+    tomlText.includes('disabled_remote_web_folders = ["remote-web-1", "remote-web-2"]'),
+  );
+  assert.ok(
+    tomlText.includes('disabled_remote_wenku_folders = ["remote-wenku-1"]'),
+  );
+  const parsed = parseConfigToml(tomlText);
+  assert.deepEqual(parsed.appSettings.sync, settings.sync);
+
+  const clamped = parseConfigToml(`[sync]
+auto_sync_enabled = true
+auto_sync_interval_hours = 9999
+json_concurrency = 99
+json_rps = 99
+wenku_cooldown_ms = 50
+disabled_remote_web_folders = [" fw1 ", "fw1", "", "fw2"]
+disabled_remote_wenku_folders = [" fk1 ", "fk1"]
+`);
+  assert.equal(clamped.hasAppSettings, true);
+  assert.equal(clamped.appSettings.sync.autoSyncIntervalHours, 720);
+  assert.equal(clamped.appSettings.sync.jsonConcurrency, 8);
+  assert.equal(clamped.appSettings.sync.jsonRps, 16);
+  assert.equal(clamped.appSettings.sync.wenkuCooldownMs, 500);
+  assert.deepEqual(
+    clamped.appSettings.sync.disabledRemoteWebFolders,
+    ["fw1", "fw2"],
+  );
+  assert.deepEqual(
+    clamped.appSettings.sync.disabledRemoteWenkuFolders,
+    ["fk1"],
+  );
+
+  const lowerClamped = parseConfigToml(`[sync]
+auto_sync_interval_hours = 0
+json_concurrency = 0
+json_rps = 0.1
+wenku_cooldown_ms = 99999
+disabledRemoteWebFolders = ["camel-web"]
+disabledRemoteWenkuFolders = ["camel-wenku"]
+`);
+  assert.equal(lowerClamped.appSettings.sync.autoSyncIntervalHours, 1);
+  assert.equal(lowerClamped.appSettings.sync.jsonConcurrency, 1);
+  assert.equal(lowerClamped.appSettings.sync.jsonRps, 0.5);
+  assert.equal(lowerClamped.appSettings.sync.wenkuCooldownMs, 10_000);
+  assert.deepEqual(
+    lowerClamped.appSettings.sync.disabledRemoteWebFolders,
+    ["camel-web"],
+  );
+  assert.deepEqual(
+    lowerClamped.appSettings.sync.disabledRemoteWenkuFolders,
+    ["camel-wenku"],
+  );
 });

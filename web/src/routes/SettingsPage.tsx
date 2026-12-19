@@ -16,6 +16,7 @@ import {
   type UiSettings,
 } from "@shared/prefs.ts";
 import { api } from "../lib/api_client.ts";
+import { RemoteFoldersSyncPanel } from "../components/sync/RemoteFoldersSyncPanel.tsx";
 import { useLibraryStore } from "../stores/library.ts";
 import { usePrefs } from "../stores/prefs.ts";
 import { useSyncStore } from "../stores/sync.ts";
@@ -249,16 +250,16 @@ export function SettingsPage() {
       return;
     }
     if (
-      !Number.isFinite(concurrency) || concurrency < 1 || concurrency > 4 ||
+      !Number.isFinite(concurrency) || concurrency < 1 || concurrency > 8 ||
       !Number.isInteger(concurrency)
     ) {
       setSyncSaved(false);
-      setSyncError("JSON 并发数需为 1–4 的整数");
+      setSyncError("Web / JSON 并发数需为 1–8 的整数");
       return;
     }
-    if (!Number.isFinite(rps) || rps < 0.5 || rps > 5) {
+    if (!Number.isFinite(rps) || rps < 0.5 || rps > 16) {
       setSyncSaved(false);
-      setSyncError("JSON 速率需在 0.5–5 req/s 之间");
+      setSyncError("JSON 速率需在 0.5–16 req/s 之间");
       return;
     }
     if (!Number.isFinite(cooldown) || cooldown < 500 || cooldown > 5000) {
@@ -271,7 +272,7 @@ export function SettingsPage() {
     setSyncSaved(false);
     setSyncError(null);
     try {
-      const nextSync: SyncSettings = {
+      const nextSync: Partial<SyncSettings> = {
         autoSyncEnabled: autoSyncEnabled(),
         autoSyncIntervalHours: Math.round(interval),
         jsonConcurrency: Math.round(concurrency),
@@ -662,11 +663,11 @@ export function SettingsPage() {
               />
             </label>
             <label class="flex flex-col gap-1 text-[11px] text-[var(--ink-muted)]">
-              <span>JSON 并发（1–4）</span>
+              <span>Web / JSON 并发（1–8）</span>
               <input
                 type="number"
                 min={1}
-                max={4}
+                max={8}
                 step={1}
                 value={jsonConcurrency()}
                 onInput={(event) => {
@@ -677,11 +678,11 @@ export function SettingsPage() {
               />
             </label>
             <label class="flex flex-col gap-1 text-[11px] text-[var(--ink-muted)]">
-              <span>JSON 速率（req/s，0.5–5，步进 0.1）</span>
+              <span>JSON 速率（req/s，0.5–16，步进 0.1）</span>
               <input
                 type="number"
                 min={0.5}
-                max={5}
+                max={16}
                 step={0.1}
                 value={jsonRps()}
                 onInput={(event) => {
@@ -734,6 +735,20 @@ export function SettingsPage() {
             </Show>
           </div>
         </form>
+
+        <div class="mt-5 border-t border-[var(--border-hairline)] pt-4">
+          <h3 class="editorial-title text-[14px] font-medium text-[var(--ink-primary)]">
+            在线收藏集同步控制
+          </h3>
+          <p class="mt-1 text-[11px] text-[var(--ink-muted)]">
+            分别选择 Web 与文库参与全库同步的在线收藏集。
+          </p>
+          <div class="mt-3">
+            <RemoteFoldersSyncPanel
+              onSaved={(updated) => setSettings(updated)}
+            />
+          </div>
+        </div>
       </section>
 
       {/* 3. Theme & default library view */}

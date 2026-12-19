@@ -41,6 +41,7 @@ import {
   DEFAULT_SYNC_SETTINGS,
   DEFAULT_UI_SETTINGS,
   sanitizeReaderPreferences,
+  sanitizeSyncSettings,
 } from "@shared/prefs.ts";
 import {
   atomicWriteBytes,
@@ -296,7 +297,7 @@ export class NovelStore {
           ? disk.readerPrefsUpdatedAt
           : 0,
       readerPrefs: sanitizeReaderPreferences(disk.readerPrefs),
-      sync: mergeDefined(DEFAULT_SYNC_SETTINGS, disk.sync),
+      sync: sanitizeSyncSettings(mergeDefined(DEFAULT_SYNC_SETTINGS, disk.sync)),
       ui: mergeDefined(DEFAULT_UI_SETTINGS, disk.ui),
     };
   }
@@ -305,12 +306,20 @@ export class NovelStore {
     if (this.configFilePath) {
       const parsed = await readConfigToml(this.configFilePath);
       if (parsed?.hasAppSettings) {
-        return parsed.appSettings;
+        return {
+          ...parsed.appSettings,
+          sync: sanitizeSyncSettings(parsed.appSettings.sync),
+        };
       }
       const legacy = await this.readLegacyJsonSettings();
-      return legacy ?? createDefaultAppSettings();
+      if (legacy) return legacy;
+      const defaults = createDefaultAppSettings();
+      return { ...defaults, sync: sanitizeSyncSettings(defaults.sync) };
     }
-    return (await this.readLegacyJsonSettings()) ?? createDefaultAppSettings();
+    const legacy = await this.readLegacyJsonSettings();
+    if (legacy) return legacy;
+    const defaults = createDefaultAppSettings();
+    return { ...defaults, sync: sanitizeSyncSettings(defaults.sync) };
   }
 
   private async writeSettingsUnlocked(next: AppSettingsDiskState): Promise<void> {
@@ -362,7 +371,7 @@ export class NovelStore {
       const current = await this.readSettingsUnlocked();
       const next: AppSettingsDiskState = {
         ...current,
-        sync: mergeDefined(current.sync, patch.sync),
+        sync: sanitizeSyncSettings(mergeDefined(current.sync, patch.sync)),
         ui: mergeDefined(current.ui, patch.ui),
       };
       await this.writeSettingsUnlocked(next);

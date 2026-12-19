@@ -127,6 +127,10 @@ export function syncStatusPath(dataRoot: string): string {
   return join(dataRoot, "state", "sync-status.json");
 }
 
+export function syncDbPath(dataRoot: string): string {
+  return join(dataRoot, "state", "sync.db");
+}
+
 export function progressDir(dataRoot: string): string {
   return join(dataRoot, "state", "progress");
 }

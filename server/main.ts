@@ -4,6 +4,7 @@ import { loadServerConfig, type ServerConfig } from "./config.ts";
 import { NovelStore } from "./storage/store.ts";
 import { LibraryDb } from "./db/library_db.ts";
 import { SearchDb } from "./db/search_db.ts";
+import { SyncDb } from "./db/sync_db.ts";
 import { LibraryRebuilder } from "./db/rebuilder.ts";
 import { NoveliaAuthManager } from "./novelia/auth.ts";
 import { NoveliaClient } from "./novelia/client.ts";
@@ -20,6 +21,7 @@ export interface StartedServer {
   server: Deno.HttpServer<Deno.NetAddr>;
   libraryDb: LibraryDb;
   searchDb: SearchDb;
+  syncDb: SyncDb;
   scheduler: SyncScheduler;
   syncEngine: SyncEngine;
   shutdown: () => Promise<void>;
@@ -37,6 +39,7 @@ export async function startServer(
   });
   const libraryDb = new LibraryDb(config.cacheDir);
   const searchDb = new SearchDb(config.cacheDir);
+  const syncDb = new SyncDb(config.dataRoot);
   const events = new SseEventHub();
   const rebuilder = new LibraryRebuilder({
     store,
@@ -57,6 +60,7 @@ export async function startServer(
     auth,
     client,
     events,
+    syncDb,
   });
   const scheduler = new SyncScheduler({
     store,
@@ -71,8 +75,15 @@ export async function startServer(
     const settings = await store.readSettings();
     client.updateRateLimits(settings.sync);
     await scheduler.start();
+    syncEngine.resumePersistedQueues();
+    void auth.warmup().catch(() => false);
   } catch (err) {
     scheduler.stop();
+    try {
+      syncDb.close();
+    } catch {
+      // Ignore close errors during startup failure cleanup.
+    }
     try {
       libraryDb.close();
     } catch {
@@ -124,9 +135,24 @@ export async function startServer(
       // Ignore scheduler stop failures during shutdown.
     }
     try {
-      syncEngine.cancel();
+      syncEngine.prepareShutdown();
     } catch {
-      // Ignore cancel failures during shutdown.
+      // Ignore shutdown preparation failures during shutdown.
+    }
+    try {
+      let idleTimer: ReturnType<typeof setTimeout> | null = null;
+      try {
+        await Promise.race([
+          syncEngine.waitForIdle(),
+          new Promise<void>((resolve) => {
+            idleTimer = setTimeout(resolve, 500);
+          }),
+        ]);
+      } finally {
+        if (idleTimer !== null) clearTimeout(idleTimer);
+      }
+    } catch {
+      // Ignore sync idle wait failures during shutdown.
     }
     try {
       events.closeAll();
@@ -135,15 +161,23 @@ export async function startServer(
     }
     try {
       let graceTimer: ReturnType<typeof setTimeout> | null = null;
-      await Promise.race([
-        server.shutdown(),
-        new Promise<void>((resolve) => {
-          graceTimer = setTimeout(resolve, 2000);
-        }),
-      ]);
-      if (graceTimer !== null) clearTimeout(graceTimer);
+      try {
+        await Promise.race([
+          server.shutdown(),
+          new Promise<void>((resolve) => {
+            graceTimer = setTimeout(resolve, 2000);
+          }),
+        ]);
+      } finally {
+        if (graceTimer !== null) clearTimeout(graceTimer);
+      }
     } catch {
       // Ignore server shutdown failures.
+    }
+    try {
+      syncDb.close();
+    } catch {
+      // Ignore DB close failures.
     }
     try {
       libraryDb.close();
@@ -164,6 +198,7 @@ export async function startServer(
     server,
     libraryDb,
     searchDb,
+    syncDb,
     scheduler,
     syncEngine,
     shutdown,

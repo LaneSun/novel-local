@@ -333,6 +333,18 @@ export interface SyncRetryDismissRequest {
   lane?: SyncLane;
 }
 
+export interface RemoteFavoredFolderDto {
+  id: string;
+  title: string;
+  enabled: boolean;
+}
+
+export interface RemoteFavoredFoldersResponse {
+  web: RemoteFavoredFolderDto[];
+  wenku: RemoteFavoredFolderDto[];
+  fetchedAt: string;
+}
+
 export interface SyncAutoRetryItemDto {
   bookKey: string;
   lane: SyncLane;

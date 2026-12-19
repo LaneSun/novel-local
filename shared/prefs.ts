@@ -48,10 +48,14 @@ export interface ReaderPreferences {
 
 export interface SyncSettings {
   autoSyncEnabled: boolean;
-  autoSyncIntervalHours: number; // default 24
-  jsonConcurrency: number; // default 2 (1..4)
-  jsonRps: number; // default 2.0 (0.5..4.0)
+  autoSyncIntervalHours: number; // default 24 (1..720)
+  jsonConcurrency: number; // default 2 (1..8)
+  jsonRps: number; // default 2.0 (0.5..16.0)
   wenkuCooldownMs: number; // default 1500 (500..10000)
+  /** Online Novelia Web favorite collection IDs excluded from full sync. */
+  disabledRemoteWebFolders: string[];
+  /** Online Novelia Wenku favorite collection IDs excluded from full sync. */
+  disabledRemoteWenkuFolders: string[];
 }
 
 export interface UiSettings {
@@ -236,6 +240,8 @@ export const DEFAULT_SYNC_SETTINGS: SyncSettings = {
   jsonConcurrency: 2,
   jsonRps: 2.0,
   wenkuCooldownMs: 1500,
+  disabledRemoteWebFolders: [],
+  disabledRemoteWenkuFolders: [],
 };
 
 export const DEFAULT_UI_SETTINGS: UiSettings = {
@@ -248,7 +254,11 @@ export function createDefaultAppSettings(): AppSettingsDiskState {
     schemaVersion: 1,
     readerPrefsUpdatedAt: 0,
     readerPrefs: structuredClone(DEFAULT_READER_PREFS),
-    sync: { ...DEFAULT_SYNC_SETTINGS },
+    sync: {
+      ...DEFAULT_SYNC_SETTINGS,
+      disabledRemoteWebFolders: [],
+      disabledRemoteWenkuFolders: [],
+    },
     ui: { ...DEFAULT_UI_SETTINGS },
   };
 }
@@ -280,6 +290,48 @@ export function applyTranslationPreset(
 
 function clamp(n: number, min: number, max: number): number {
   return Number.isFinite(n) ? Math.min(max, Math.max(min, n)) : min;
+}
+
+function sanitizeStringIdList(input: unknown): string[] {
+  if (!Array.isArray(input)) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of input) {
+    if (typeof raw !== "string") continue;
+    const trimmed = raw.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    out.push(trimmed);
+  }
+  return out;
+}
+
+export function sanitizeSyncSettings(input: unknown): SyncSettings {
+  const raw = (input && typeof input === "object" ? input : {}) as Partial<SyncSettings>;
+  const intervalRaw = Number(raw.autoSyncIntervalHours);
+  const concRaw = Number(raw.jsonConcurrency);
+  const rpsRaw = Number(raw.jsonRps);
+  const cooldownRaw = Number(raw.wenkuCooldownMs);
+
+  return {
+    autoSyncEnabled: typeof raw.autoSyncEnabled === "boolean"
+      ? raw.autoSyncEnabled
+      : DEFAULT_SYNC_SETTINGS.autoSyncEnabled,
+    autoSyncIntervalHours: Number.isFinite(intervalRaw)
+      ? Math.round(clamp(intervalRaw, 1, 720))
+      : DEFAULT_SYNC_SETTINGS.autoSyncIntervalHours,
+    jsonConcurrency: Number.isFinite(concRaw)
+      ? Math.round(clamp(concRaw, 1, 8))
+      : DEFAULT_SYNC_SETTINGS.jsonConcurrency,
+    jsonRps: Number.isFinite(rpsRaw)
+      ? Math.round(clamp(rpsRaw, 0.5, 16) * 10) / 10
+      : DEFAULT_SYNC_SETTINGS.jsonRps,
+    wenkuCooldownMs: Number.isFinite(cooldownRaw)
+      ? Math.round(clamp(cooldownRaw, 500, 10_000))
+      : DEFAULT_SYNC_SETTINGS.wenkuCooldownMs,
+    disabledRemoteWebFolders: sanitizeStringIdList(raw.disabledRemoteWebFolders),
+    disabledRemoteWenkuFolders: sanitizeStringIdList(raw.disabledRemoteWenkuFolders),
+  };
 }
 
 export function sanitizeReaderPreferences(input: unknown): ReaderPreferences {

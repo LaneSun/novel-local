@@ -15,6 +15,7 @@ import type {
   LibraryListResponse,
   PrefsGetResponse,
   ReaderManifestDto,
+  RemoteFavoredFoldersResponse,
   SyncRetryDismissRequest,
   SyncRetryRequest,
   SyncStateSnapshotDto,
@@ -357,13 +358,18 @@ class MockAuth {
 
 class MockClient {
   updateCalls: RateLimitSync[] = [];
+  favored: RemoteFavoredList = { favoredWeb: [], favoredWenku: [] };
+  listFavoredCalls = 0;
+  listFavoredError: unknown = null;
 
   updateRateLimits(sync: RateLimitSync): void {
     this.updateCalls.push({ ...sync });
   }
 
   async listFavored(_signal?: AbortSignal): Promise<RemoteFavoredList> {
-    return { favoredWeb: [], favoredWenku: [] };
+    this.listFavoredCalls += 1;
+    if (this.listFavoredError) throw this.listFavoredError;
+    return this.favored;
   }
 
   async listAllFavoredWeb(
@@ -1793,6 +1799,8 @@ Deno.test("HTTP API: fonts, prefs LWW, settings hot reconfiguration", async () =
       jsonConcurrency: 3,
       jsonRps: 3.5,
       wenkuCooldownMs: 2500,
+      disabledRemoteWebFolders: [],
+      disabledRemoteWenkuFolders: [],
     };
     res = await env.handler(
       jsonRequest("PUT", "/api/settings", {
@@ -2400,5 +2408,102 @@ Deno.test("HTTP API: per-lane sync controls and manual retry endpoints", async (
       bookKey: WEB_KEY,
       lane: "web",
     });
+  });
+});
+
+Deno.test("HTTP API: GET /api/sync/remote-folders merges live folders with disabled settings", async () => {
+  await withEnv(async (env) => {
+    env.mockClient.favored = {
+      favoredWeb: [
+        { id: "fw1", title: "网页收藏一" },
+        { id: "fw2", title: "网页收藏二" },
+      ],
+      favoredWenku: [
+        { id: "fk1", title: "文库收藏一" },
+        { id: "fk2", title: "文库收藏二" },
+      ],
+    };
+
+    let res = await env.handler(
+      jsonRequest("PUT", "/api/settings", {
+        sync: {
+          disabledRemoteWebFolders: ["fw2"],
+          disabledRemoteWenkuFolders: ["fk1"],
+        },
+      }),
+    );
+    assert.equal(res.status, 200);
+    const updated = await res.json() as AppSettingsDiskState;
+    assert.deepEqual(updated.sync.disabledRemoteWebFolders, ["fw2"]);
+    assert.deepEqual(updated.sync.disabledRemoteWenkuFolders, ["fk1"]);
+    // Untouched sync settings remain at their defaults.
+    assert.equal(updated.sync.jsonConcurrency, DEFAULT_SYNC_SETTINGS.jsonConcurrency);
+
+    res = await env.handler(
+      new Request("http://localhost/api/sync/remote-folders"),
+    );
+    assert.equal(res.status, 200);
+    const body = await res.json() as RemoteFavoredFoldersResponse;
+    assert.deepEqual(body.web, [
+      { id: "fw1", title: "网页收藏一", enabled: true },
+      { id: "fw2", title: "网页收藏二", enabled: false },
+    ]);
+    assert.deepEqual(body.wenku, [
+      { id: "fk1", title: "文库收藏一", enabled: false },
+      { id: "fk2", title: "文库收藏二", enabled: true },
+    ]);
+    assert.ok(Number.isFinite(Date.parse(body.fetchedAt)));
+    assert.equal(env.mockClient.listFavoredCalls, 1);
+
+    // Auth configuration/login failures map to 401.
+    env.mockClient.listFavoredError = Object.assign(new Error("not configured"), {
+      code: "UNCONFIGURED",
+    });
+    res = await env.handler(
+      new Request("http://localhost/api/sync/remote-folders"),
+    );
+    assert.equal(res.status, 401);
+    assert.equal(
+      (await res.json() as ApiErrorEnvelope).error.code,
+      "UNCONFIGURED",
+    );
+
+    env.mockClient.listFavoredError = Object.assign(new Error("login failed"), {
+      code: "LOGIN_FAILED",
+    });
+    res = await env.handler(
+      new Request("http://localhost/api/sync/remote-folders"),
+    );
+    assert.equal(res.status, 401);
+    assert.equal(
+      (await res.json() as ApiErrorEnvelope).error.code,
+      "LOGIN_FAILED",
+    );
+
+    // Other upstream failures map to 502 with code and message preserved.
+    env.mockClient.listFavoredError = Object.assign(new Error("upstream 500"), {
+      code: "UPSTREAM_5XX",
+    });
+    res = await env.handler(
+      new Request("http://localhost/api/sync/remote-folders"),
+    );
+    assert.equal(res.status, 502);
+    const upstreamErr = (await res.json() as ApiErrorEnvelope).error;
+    assert.equal(upstreamErr.code, "UPSTREAM_5XX");
+    assert.equal(upstreamErr.message, "upstream 500");
+
+    // Missing client listFavored capability -> 503.
+    const noClientHandler = createAppHandler({
+      ...env.deps,
+      client: { updateRateLimits: () => {} },
+    });
+    res = await noClientHandler(
+      new Request("http://localhost/api/sync/remote-folders"),
+    );
+    assert.equal(res.status, 503);
+    assert.equal(
+      (await res.json() as ApiErrorEnvelope).error.code,
+      "SYNC_CLIENT_UNAVAILABLE",
+    );
   });
 });

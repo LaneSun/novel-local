@@ -83,9 +83,9 @@ export function Masthead() {
           <A
             href="/"
             class="editorial-title select-none text-[17px] font-semibold leading-none tracking-[-0.03em] text-[var(--ink-primary)] sm:text-[19px]"
-            aria-label="novel. 首页"
+            aria-label="Novel. 首页"
           >
-            novel<span style={{ "color": "var(--accent-brand)" }}>.</span>
+            Novel<span style={{ "color": "var(--accent-brand)" }}>.</span>
           </A>
         </div>
 

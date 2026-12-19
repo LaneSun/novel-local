@@ -796,7 +796,7 @@ export function ImportPreviewModal(props: ImportPreviewModalProps) {
                               <div class="mb-2 text-[10px] uppercase tracking-[0.16em] text-[var(--ink-muted)]">
                                 正文节选 · 600 字
                               </div>
-                              <pre class="max-h-[200px] overflow-auto whitespace-pre-wrap break-words text-[12.5px] leading-relaxed text-[var(--ink-primary)]" style={{ "font-family": "var(--font-serif)" }}>
+                              <pre class="max-h-[200px] overflow-auto whitespace-pre-wrap break-words text-[12.5px] leading-relaxed text-[var(--ink-primary)]" style={{ "font-family": "var(--font-sans)" }}>
                                 {txt().snippet}
                               </pre>
                             </div>

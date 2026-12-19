@@ -14,6 +14,8 @@ import type {
   PrefsGetResponse,
   PrefsPutRequest,
   ReaderManifestDto,
+  RemoteFavoredFolderDto,
+  RemoteFavoredFoldersResponse,
   SettingsResponse,
   SettingsUpdateRequest,
   SyncRetryDismissRequest,
@@ -47,7 +49,10 @@ import type { LibraryDb } from "../db/library_db.ts";
 import type { SearchDb } from "../db/search_db.ts";
 import type { LibraryRebuilder } from "../db/rebuilder.ts";
 import type { NoveliaAuthManager } from "../novelia/auth.ts";
-import type { NoveliaClient } from "../novelia/client.ts";
+import type {
+  NoveliaClient,
+  RemoteFavoredList,
+} from "../novelia/client.ts";
 import { ImportServiceError } from "../import/importer.ts";
 import type { LocalImportService } from "../import/importer.ts";
 import { validateAndParseEpub } from "../import/epub_parser.ts";
@@ -114,7 +119,8 @@ export interface AppRouterDeps {
   searchDb: SearchDb;
   rebuilder: LibraryRebuilder;
   auth: Pick<NoveliaAuthManager, "getStatus" | "testAndReload">;
-  client?: Pick<NoveliaClient, "updateRateLimits">;
+  client?: Pick<NoveliaClient, "updateRateLimits"> &
+    Partial<Pick<NoveliaClient, "listFavored">>;
   importer: LocalImportService;
   syncEngine: SyncEngineLike;
   scheduler: SyncSchedulerLike;
@@ -2043,6 +2049,67 @@ export function createAppHandler(
     return jsonResponse(snapshot);
   };
 
+  const handleGetRemoteFolders = async (): Promise<Response> => {
+    if (!deps.client?.listFavored) {
+      throw new RouterHttpError(
+        "SYNC_CLIENT_UNAVAILABLE",
+        503,
+        "同步客户端不可用",
+      );
+    }
+    let favored: RemoteFavoredList;
+    try {
+      favored = await deps.client.listFavored();
+    } catch (err) {
+      const code = err && typeof err === "object" && "code" in err
+        ? String((err as { code?: unknown }).code ?? "")
+        : "";
+      const message = err instanceof Error && err.message
+        ? err.message
+        : "获取远程收藏夹失败";
+      if (code === "UNCONFIGURED" || code === "LOGIN_FAILED") {
+        throw new RouterHttpError(code, 401, message);
+      }
+      throw new RouterHttpError(
+        code || "REMOTE_FOLDERS_FAILED",
+        502,
+        message,
+      );
+    }
+    const settings = await deps.store.readSettings();
+    const disabledWeb = new Set(
+      settings.sync.disabledRemoteWebFolders ?? [],
+    );
+    const disabledWenku = new Set(
+      settings.sync.disabledRemoteWenkuFolders ?? [],
+    );
+    const toDto = (
+      folder: { id?: unknown; title?: unknown },
+      disabled: Set<string>,
+    ): RemoteFavoredFolderDto | null => {
+      const id = typeof folder?.id === "string" ? folder.id : "";
+      if (!id) return null;
+      const title = typeof folder?.title === "string" ? folder.title : "";
+      return { id, title, enabled: !disabled.has(id) };
+    };
+    const web = (Array.isArray(favored?.favoredWeb)
+      ? favored.favoredWeb
+      : [])
+      .map((folder) => toDto(folder, disabledWeb))
+      .filter((item): item is RemoteFavoredFolderDto => item !== null);
+    const wenku = (Array.isArray(favored?.favoredWenku)
+      ? favored.favoredWenku
+      : [])
+      .map((folder) => toDto(folder, disabledWenku))
+      .filter((item): item is RemoteFavoredFolderDto => item !== null);
+    const response: RemoteFavoredFoldersResponse = {
+      web,
+      wenku,
+      fetchedAt: new Date().toISOString(),
+    };
+    return jsonResponse(response);
+  };
+
   const handleSyncTrigger = async (ctx: RouteContext): Promise<Response> => {
     const body = await readJsonObject<SyncTriggerRequest>(ctx.req);
     const result = deps.syncEngine.trigger(body, "manual");
@@ -2449,6 +2516,7 @@ export function createAppHandler(
     route("GET", "/api/auth/status", handleAuthStatus),
     route("POST", "/api/auth/reload", handleAuthReload),
     route("GET", "/api/sync/status", handleSyncStatus),
+    route("GET", "/api/sync/remote-folders", handleGetRemoteFolders),
     route("POST", "/api/sync/trigger", handleSyncTrigger),
     route("POST", "/api/sync/pause", handleSyncPause),
     route("POST", "/api/sync/resume", handleSyncResume),

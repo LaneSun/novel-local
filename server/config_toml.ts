@@ -11,6 +11,7 @@ import {
   DEFAULT_UI_SETTINGS,
   createDefaultAppSettings,
   sanitizeReaderPreferences,
+  sanitizeSyncSettings,
   type AppSettingsDiskState,
   type ReaderPreferences,
   type SyncSettings,
@@ -81,46 +82,35 @@ function asBoolean(value: unknown): boolean | undefined {
   return typeof value === "boolean" ? value : undefined;
 }
 
-function clamp(n: number, min: number, max: number): number {
-  return Math.min(max, Math.max(min, n));
-}
-
 function parseSyncSection(raw: unknown): { value: SyncSettings; present: boolean } {
   if (!isRecord(raw)) {
     return { value: { ...DEFAULT_SYNC_SETTINGS }, present: false };
   }
   const autoSyncEnabled = asBoolean(raw.auto_sync_enabled) ??
-    asBoolean(raw.autoSyncEnabled) ??
-    DEFAULT_SYNC_SETTINGS.autoSyncEnabled;
+    asBoolean(raw.autoSyncEnabled);
   const intervalRaw = asFiniteNumber(raw.auto_sync_interval_hours) ??
     asFiniteNumber(raw.autoSyncIntervalHours);
-  const autoSyncIntervalHours = intervalRaw !== undefined
-    ? clamp(Math.round(intervalRaw), 1, 720)
-    : DEFAULT_SYNC_SETTINGS.autoSyncIntervalHours;
   const concRaw = asFiniteNumber(raw.json_concurrency) ??
     asFiniteNumber(raw.jsonConcurrency);
-  const jsonConcurrency = concRaw !== undefined
-    ? clamp(Math.round(concRaw), 1, 4)
-    : DEFAULT_SYNC_SETTINGS.jsonConcurrency;
   const rpsRaw = asFiniteNumber(raw.json_rps) ?? asFiniteNumber(raw.jsonRps);
-  const jsonRps = rpsRaw !== undefined
-    ? Math.round(clamp(rpsRaw, 0.5, 4) * 10) / 10
-    : DEFAULT_SYNC_SETTINGS.jsonRps;
   const cooldownRaw = asFiniteNumber(raw.wenku_cooldown_ms) ??
     asFiniteNumber(raw.wenkuCooldownMs);
-  const wenkuCooldownMs = cooldownRaw !== undefined
-    ? clamp(Math.round(cooldownRaw), 500, 10_000)
-    : DEFAULT_SYNC_SETTINGS.wenkuCooldownMs;
+  const disabledWeb = raw.disabled_remote_web_folders ??
+    raw.disabledRemoteWebFolders;
+  const disabledWenku = raw.disabled_remote_wenku_folders ??
+    raw.disabledRemoteWenkuFolders;
 
   return {
     present: true,
-    value: {
+    value: sanitizeSyncSettings({
       autoSyncEnabled,
-      autoSyncIntervalHours,
-      jsonConcurrency,
-      jsonRps,
-      wenkuCooldownMs,
-    },
+      autoSyncIntervalHours: intervalRaw,
+      jsonConcurrency: concRaw,
+      jsonRps: rpsRaw,
+      wenkuCooldownMs: cooldownRaw,
+      disabledRemoteWebFolders: disabledWeb,
+      disabledRemoteWenkuFolders: disabledWenku,
+    }),
   };
 }
 
@@ -328,7 +318,7 @@ export function formatConfigToml(
 ): string {
   const r = sanitizeReaderPreferences(appSettings.readerPrefs);
   const t = r.translation;
-  const s = appSettings.sync;
+  const s = sanitizeSyncSettings(appSettings.sync);
   const u = appSettings.ui;
 
   return `# novel-local application configuration & settings
@@ -355,6 +345,8 @@ auto_sync_interval_hours = ${tomlNumber(s.autoSyncIntervalHours)}
 json_concurrency = ${tomlNumber(s.jsonConcurrency)}
 json_rps = ${tomlNumber(s.jsonRps)}
 wenku_cooldown_ms = ${tomlNumber(s.wenkuCooldownMs)}
+disabled_remote_web_folders = ${tomlStringArray(s.disabledRemoteWebFolders)}
+disabled_remote_wenku_folders = ${tomlStringArray(s.disabledRemoteWenkuFolders)}
 
 [ui]
 library_view = ${tomlString(u.libraryView)}

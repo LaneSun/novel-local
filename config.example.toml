@@ -25,9 +25,13 @@ env_file = ".env"
 [sync]
 auto_sync_enabled = true
 auto_sync_interval_hours = 24
+# JSON API concurrency (1..8) and requests per second (0.5..16)
 json_concurrency = 2
 json_rps = 2
 wenku_cooldown_ms = 1500
+# Online Novelia collection IDs excluded from full sync (local books still update)
+disabled_remote_web_folders = []
+disabled_remote_wenku_folders = []
 
 [ui]
 library_view = "list"

@@ -296,14 +296,24 @@ export class NoveliaClient {
   updateRateLimits(
     sync: Pick<SyncSettings, "jsonConcurrency" | "jsonRps" | "wenkuCooldownMs">,
   ): void {
-    const jsonConcurrency = Math.max(1, Math.min(4, Math.trunc(sync.jsonConcurrency || 2)));
-    const jsonRps = Math.max(0.2, Math.min(5, Number(sync.jsonRps) || 2));
-    const wenkuCooldownMs = Math.max(500, Math.min(10_000, Math.trunc(sync.wenkuCooldownMs || 1500)));
+    const concRaw = Number(sync.jsonConcurrency);
+    const jsonConcurrency = Number.isFinite(concRaw)
+      ? Math.max(1, Math.min(8, Math.trunc(concRaw)))
+      : 2;
+    const rpsRaw = Number(sync.jsonRps);
+    const jsonRps = Number.isFinite(rpsRaw)
+      ? Math.max(0.2, Math.min(16, rpsRaw))
+      : 2;
+    const cooldownRaw = Number(sync.wenkuCooldownMs);
+    const wenkuCooldownMs = Number.isFinite(cooldownRaw)
+      ? Math.max(500, Math.min(10_000, Math.trunc(cooldownRaw)))
+      : 1500;
+    const highThroughput = jsonConcurrency >= 4 || jsonRps > 4;
     this.jsonLimiter = new TokenBucketLimiter({
       maxConcurrency: jsonConcurrency,
       rps: jsonRps,
-      minJitterMs: 100,
-      maxJitterMs: 350,
+      minJitterMs: highThroughput ? 20 : 100,
+      maxJitterMs: highThroughput ? 80 : 350,
     });
     this.wenkuFileLimiter = new TokenBucketLimiter({
       maxConcurrency: 1,

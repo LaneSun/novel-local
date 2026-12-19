@@ -707,3 +707,189 @@ Deno.test("listAllFavoredWeb and listAllFavoredWenku paginate 0-indexed pages cl
     assertEquals(JSON.stringify(seenPages), JSON.stringify(["web:0", "web:1", "wenku:0"]));
   });
 });
+
+Deno.test("warmup and getStatus auto-restore persisted refresh-token session without persisting access tokens", async () => {
+  await withTempDir(async (dir) => {
+    const envPath = await writeSyntheticEnv(dir);
+    const runtimeDir = join(dir, "runtime");
+    await Deno.mkdir(runtimeDir, { recursive: true });
+    const nowSec = Math.floor(Date.now() / 1000);
+    const accessToken = makeJwt({
+      sub: "u1",
+      role: "admin",
+      exp: nowSec + 3600,
+      crat: nowSec - 40 * 86400,
+    });
+    const refreshToken = makeJwt({ sub: "u1", exp: nowSec + 7 * 86400 });
+    const sessionPath = join(runtimeDir, "novelia-session.json");
+    await Deno.writeTextFile(
+      sessionPath,
+      JSON.stringify({ refreshToken }) + "\n",
+      { mode: 0o600 },
+    );
+
+    let loginCalls = 0;
+    let refreshCalls = 0;
+    let refreshCookie: string | null = null;
+    const mockFetch: typeof fetch = async (input, init) => {
+      const url = urlOf(input);
+      if (url === "https://auth.example.test/v1/auth/login") {
+        loginCalls++;
+        return plainJwtResponse(accessToken, refreshToken);
+      }
+      if (url === "https://auth.example.test/v1/auth/refresh?app=n") {
+        refreshCalls++;
+        refreshCookie = new Headers(init?.headers).get("cookie");
+        return plainJwtResponse(accessToken, refreshToken);
+      }
+      throw new Error(`unexpected auth URL ${url}`);
+    };
+
+    const auth = new NoveliaAuthManager({
+      envFilePath: envPath,
+      runtimeDir,
+      authBaseUrl: "https://auth.example.test",
+      fetchFn: mockFetch,
+    });
+    assertEquals(await auth.warmup(), true);
+    assertEquals(loginCalls, 0);
+    assertEquals(refreshCalls, 1);
+    assertEquals(refreshCookie, `refresh-token=${refreshToken}`);
+    // Already warm: another warmup makes zero network calls.
+    assertEquals(await auth.warmup(), true);
+    assertEquals(refreshCalls, 1);
+
+    const status = await auth.getStatus();
+    assertEquals(status.state, "authenticated");
+    assertEquals(status.account?.usernameMasked, "al***t");
+    assertEquals(status.account?.role, "admin");
+    let sessionText = await Deno.readTextFile(sessionPath);
+    let sessionJson = JSON.parse(sessionText);
+    assertEquals(sessionJson.refreshToken, refreshToken);
+    assert(!sessionText.includes(accessToken), "session file must not contain access token");
+    assert(!sessionText.includes("dummy-password-123"), "session file must not contain password");
+    assert(!Object.prototype.hasOwnProperty.call(sessionJson, "accessToken"));
+
+    // Simulated restart: fresh auth instance auto-restores via getStatus().
+    loginCalls = 0;
+    refreshCalls = 0;
+    const restarted = new NoveliaAuthManager({
+      envFilePath: envPath,
+      runtimeDir,
+      authBaseUrl: "https://auth.example.test",
+      fetchFn: mockFetch,
+    });
+    const restored = await restarted.getStatus();
+    assertEquals(restored.state, "authenticated");
+    assertEquals(restored.account?.usernameMasked, "al***t");
+    assert(restored.tokenExpiresAt !== null);
+    assertEquals(loginCalls, 0);
+    assertEquals(refreshCalls, 1);
+    sessionText = await Deno.readTextFile(sessionPath);
+    sessionJson = JSON.parse(sessionText);
+    assertEquals(sessionJson.refreshToken, refreshToken);
+    assert(!sessionText.includes(accessToken), "restored session must not persist access token");
+
+    // No credentials configured: warmup returns false with zero network I/O.
+    let networkCalls = 0;
+    const unconfigured = new NoveliaAuthManager({
+      envFilePath: join(dir, "missing.env"),
+      runtimeDir,
+      authBaseUrl: "https://auth.example.test",
+      fetchFn: async () => {
+        networkCalls++;
+        throw new Error("network must not be called");
+      },
+    });
+    assertEquals(await unconfigured.warmup(), false);
+    assertEquals(networkCalls, 0);
+  });
+});
+
+Deno.test("updateRateLimits clamps jsonConcurrency to 8, jsonRps to 16, and switches jitter", async () => {
+  await withTempDir(async (dir) => {
+    const auth = new NoveliaAuthManager({
+      envFilePath: join(dir, "missing.env"),
+      runtimeDir: join(dir, "runtime"),
+    });
+    const client = new NoveliaClient({ auth });
+    type LimiterSnapshot = {
+      maxConcurrency: number;
+      rps: number;
+      minJitterMs: number;
+      maxJitterMs: number;
+      minIntervalMs: number;
+    };
+    const inspect = () => {
+      const jsonLimiter = (client as unknown as {
+        jsonLimiter: LimiterSnapshot;
+      }).jsonLimiter;
+      const wenkuLimiter = (client as unknown as {
+        wenkuFileLimiter: LimiterSnapshot;
+      }).wenkuFileLimiter;
+      return {
+        json: jsonLimiter,
+        wenku: wenkuLimiter,
+      };
+    };
+
+    client.updateRateLimits({
+      jsonConcurrency: 99,
+      jsonRps: 99,
+      wenkuCooldownMs: 999_999,
+    });
+    let limits = inspect();
+    assertEquals(limits.json.maxConcurrency, 8);
+    assertEquals(limits.json.rps, 16);
+    assertEquals(limits.json.minJitterMs, 20);
+    assertEquals(limits.json.maxJitterMs, 80);
+    assertEquals(limits.wenku.minIntervalMs, 10_000);
+
+    client.updateRateLimits({
+      jsonConcurrency: 4,
+      jsonRps: 2,
+      wenkuCooldownMs: 10,
+    });
+    limits = inspect();
+    assertEquals(limits.json.maxConcurrency, 4);
+    assertEquals(limits.json.rps, 2);
+    assertEquals(limits.json.minJitterMs, 20);
+    assertEquals(limits.json.maxJitterMs, 80);
+    assertEquals(limits.wenku.minIntervalMs, 500);
+
+    client.updateRateLimits({
+      jsonConcurrency: 0,
+      jsonRps: 0,
+      wenkuCooldownMs: 0,
+    });
+    limits = inspect();
+    assertEquals(limits.json.maxConcurrency, 1);
+    assertEquals(limits.json.rps, 0.2);
+    assertEquals(limits.json.minJitterMs, 100);
+    assertEquals(limits.json.maxJitterMs, 350);
+    assertEquals(limits.wenku.minIntervalMs, 500);
+
+    client.updateRateLimits({
+      jsonConcurrency: -5,
+      jsonRps: 0.05,
+      wenkuCooldownMs: -100,
+    });
+    limits = inspect();
+    assertEquals(limits.json.maxConcurrency, 1);
+    assertEquals(limits.json.rps, 0.2);
+    assertEquals(limits.json.minJitterMs, 100);
+    assertEquals(limits.json.maxJitterMs, 350);
+    assertEquals(limits.wenku.minIntervalMs, 500);
+
+    client.updateRateLimits({
+      jsonConcurrency: 2,
+      jsonRps: 8,
+      wenkuCooldownMs: 1500,
+    });
+    limits = inspect();
+    assertEquals(limits.json.maxConcurrency, 2);
+    assertEquals(limits.json.rps, 8);
+    assertEquals(limits.json.minJitterMs, 20);
+    assertEquals(limits.json.maxJitterMs, 80);
+  });
+});

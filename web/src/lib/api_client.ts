@@ -16,6 +16,7 @@ import type {
   PrefsPutRequest,
   ReaderManifestDto,
   RebuildStateSnapshotDto,
+  RemoteFavoredFoldersResponse,
   SettingsResponse,
   SettingsUpdateRequest,
   SyncRetryDismissRequest,
@@ -392,6 +393,10 @@ export const api = {
 
   getSyncStatus(): Promise<SyncStateSnapshotDto> {
     return request<SyncStateSnapshotDto>("/api/sync/status");
+  },
+
+  getRemoteFolders(): Promise<RemoteFavoredFoldersResponse> {
+    return request<RemoteFavoredFoldersResponse>("/api/sync/remote-folders");
   },
 
   triggerSync(req: SyncTriggerRequest): Promise<SyncTriggerResponse> {

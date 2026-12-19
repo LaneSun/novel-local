@@ -73,6 +73,11 @@ import {
 import type { NovelStore } from "../storage/store.ts";
 import type { LibraryDb } from "../db/library_db.ts";
 import type { SearchDb } from "../db/search_db.ts";
+import {
+  SyncDb,
+  type PersistedAutoRetryRow,
+  type PersistedSyncTarget,
+} from "../db/sync_db.ts";
 import type { NoveliaAuthManager } from "../novelia/auth.ts";
 import {
   NoveliaApiError,
@@ -154,6 +159,7 @@ export interface SyncEngineOptions {
   flushIntervalMs?: number;
   retryBackoffBaseMs?: number;
   maxAutoRetries?: number;
+  syncDb?: SyncDb;
 }
 
 interface EngineJob {
@@ -186,6 +192,7 @@ interface EngineJob {
   resumeWaiters: Array<() => void>;
   lastProgressEmitMs: number;
   lastProgressSignature: string | null;
+  retryOnly?: boolean;
 }
 
 interface SyncTarget {
@@ -368,6 +375,9 @@ export class SyncEngine {
   private readonly maxAutoRetries: number;
   private statusWriteChain: Promise<void> = Promise.resolve();
   private idleWaiters: Array<() => void> = [];
+  private syncDb: SyncDb | null = null;
+  private ownedSyncDb = false;
+  private shuttingDown = false;
 
   private recentLogs: SyncLogEntryDto[] = [];
   private nextLogId = 1;
@@ -425,6 +435,39 @@ export class SyncEngine {
       ],
     ]);
     this.scheduleProvider = options.getScheduleSnapshot ?? null;
+    if (options.syncDb) {
+      this.syncDb = options.syncDb;
+    }
+  }
+
+  private ensureSyncDb(): SyncDb {
+    if (this.syncDb) return this.syncDb;
+    const db = new SyncDb(this.store.dataRoot);
+    this.syncDb = db;
+    this.ownedSyncDb = true;
+    return db;
+  }
+
+  close(): void {
+    if (!this.ownedSyncDb || !this.syncDb) return;
+    try {
+      this.syncDb.close();
+    } catch {
+      // Ignore close errors during cleanup.
+    }
+    this.syncDb = null;
+    this.ownedSyncDb = false;
+  }
+
+  private async resolveWebConcurrency(): Promise<number> {
+    try {
+      const settings = await this.store.readSettings();
+      const raw = Number(settings.sync.jsonConcurrency);
+      if (!Number.isFinite(raw)) return 2;
+      return Math.min(8, Math.max(1, Math.trunc(raw)));
+    } catch {
+      return 2;
+    }
   }
 
   private getLane(lane: SyncLane): LaneRuntime {
@@ -448,9 +491,69 @@ export class SyncEngine {
     return { ...this.fallbackSchedule };
   }
 
+  private toPersistedAutoRetryRow(item: AutoRetryEntry): PersistedAutoRetryRow {
+    const target: PersistedSyncTarget = {
+      bookKey: item.target.bookKey,
+      kind: item.target.kind,
+      providerId: item.target.providerId,
+      novelId: item.target.novelId,
+      wenkuId: item.target.wenkuId,
+      title: item.target.title,
+      folderTitles: [...item.target.folderTitles],
+    };
+    return {
+      bookKey: item.bookKey,
+      lane: item.lane,
+      title: item.title,
+      mode: item.mode,
+      attempt: item.attempt,
+      maxAttempts: item.maxAttempts,
+      nextRetryAt: item.nextRetryAt,
+      lastErrorCode: item.lastErrorCode,
+      lastErrorMessage: item.lastErrorMessage,
+      failedAt: item.failedAt,
+      target,
+    };
+  }
+
+  private jobFromQueueItem(item: SyncQueueItemDto): EngineJob {
+    return {
+      jobId: item.jobId,
+      lane: item.lane,
+      scope: item.scope,
+      targetId: item.targetId,
+      mode: item.mode,
+      trigger: item.trigger,
+      status: "queued",
+      phase: "idle",
+      queuedAt: item.queuedAt,
+      startedAt: item.queuedAt,
+      finishedAt: null,
+      booksChecked: 0,
+      booksTotal: 0,
+      booksUpdated: 0,
+      chaptersDownloaded: 0,
+      volumesMerged: 0,
+      currentBookKey: null,
+      currentBookTitle: null,
+      currentBookStage: null,
+      currentUnitDone: 0,
+      currentUnitTotal: 0,
+      errorMessage: null,
+      warningsCount: 0,
+      controller: new AbortController(),
+      paused: false,
+      cancelRequested: false,
+      resumeWaiters: [],
+      lastProgressEmitMs: 0,
+      lastProgressSignature: null,
+    };
+  }
+
   async initHistory(): Promise<void> {
+    const db = this.ensureSyncDb();
     const status = await this.readSyncStatusFull();
-    this.history = Array.isArray(status.history)
+    const legacyHistory = Array.isArray(status.history)
       ? status.history.slice(0, MAX_HISTORY)
       : [];
     const deduped = new Map<string, ManualRetryItem>();
@@ -459,7 +562,47 @@ export class SyncEngine {
       if (item.lane !== "web" && item.lane !== "wenku") continue;
       deduped.set(item.bookKey, { ...item });
     }
-    this.manualRetryQueue = Array.from(deduped.values());
+    const legacyManualRetry = Array.from(deduped.values());
+
+    if (db.getMeta("migrated_from_json") !== "1") {
+      if (db.listManualRetry().length === 0 && legacyManualRetry.length > 0) {
+        db.replaceAllManualRetry(legacyManualRetry);
+      }
+      if (legacyHistory.length > 0) {
+        db.seedHistoryIfEmpty(legacyHistory, MAX_HISTORY);
+      }
+      db.setMeta("migrated_from_json", "1");
+    }
+
+    this.manualRetryQueue = db.listManualRetry();
+    this.history = db.listHistory(MAX_HISTORY);
+    this.recentLogs = db.listRecentLogs(MAX_RECENT_LOGS);
+    let maxLogId = 0;
+    for (const entry of this.recentLogs) {
+      if (entry.id > maxLogId) maxLogId = entry.id;
+    }
+    this.nextLogId = maxLogId + 1;
+
+    for (const lane of ["web", "wenku"] as const) {
+      const runtime = this.getLane(lane);
+      runtime.autoRetryQueue = db.listAutoRetry(lane).map((row) => ({
+        bookKey: row.bookKey,
+        lane: row.lane,
+        title: row.title,
+        mode: row.mode,
+        attempt: row.attempt,
+        maxAttempts: row.maxAttempts,
+        nextRetryAt: row.nextRetryAt,
+        lastErrorCode: row.lastErrorCode,
+        lastErrorMessage: row.lastErrorMessage,
+        failedAt: row.failedAt,
+        target: { ...row.target, folderTitles: [...row.target.folderTitles] },
+      }));
+      runtime.queue = db.listQueuedJobs(lane).map((item) =>
+        this.jobFromQueueItem(item)
+      );
+    }
+
     this.fallbackSchedule = {
       ...this.fallbackSchedule,
       lastRunAt: status.lastScheduledRunAt ?? null,
@@ -547,6 +690,20 @@ export class SyncEngine {
   private async persistManualRetryQueue(job?: EngineJob | null): Promise<void> {
     const snapshot = this.manualRetryQueue.map((item) => ({ ...item }));
     try {
+      this.ensureSyncDb().replaceAllManualRetry(snapshot);
+    } catch (err) {
+      if (job) {
+        this.appendLog(
+          job,
+          "warn",
+          `Failed to persist manual retry queue to SQLite: ${
+            errorMessage(err)
+          }`,
+          { code: "RETRY_PERSIST_FAILED" },
+        );
+      }
+    }
+    try {
       await this.mutateSyncStatus((disk) => ({
         ...disk,
         manualRetryQueue: snapshot,
@@ -623,12 +780,28 @@ export class SyncEngine {
     message: string,
     opts?: { bookKey?: string | null; code?: string | null },
   ): SyncLogEntryDto {
+    const ts = this.nowIso();
+    const bookKey = opts?.bookKey ?? null;
+    const code = opts?.code ?? null;
+    let id = this.nextLogId++;
+    try {
+      const persisted = this.ensureSyncDb().appendLog(
+        { ts, level, bookKey, code, message },
+        MAX_RECENT_LOGS,
+      );
+      if (persisted.id > 0) {
+        id = persisted.id;
+        if (id >= this.nextLogId) this.nextLogId = id + 1;
+      }
+    } catch {
+      // Logging must never crash the sync engine when SQLite is unavailable.
+    }
     const entry: SyncLogEntryDto = {
-      id: this.nextLogId++,
-      ts: this.nowIso(),
+      id,
+      ts,
       level,
-      bookKey: opts?.bookKey ?? null,
-      code: opts?.code ?? null,
+      bookKey,
+      code,
       message,
     };
     this.recentLogs.push(entry);
@@ -1008,6 +1181,7 @@ export class SyncEngine {
     if (queuedSame) {
       if (requestedRank > MODE_RANK[queuedSame.mode]) {
         queuedSame.mode = mode;
+        this.ensureSyncDb().upsertQueuedJob(this.toQueueItem(queuedSame));
       }
       return { lane, status: "coalesced", jobId: queuedSame.jobId };
     }
@@ -1060,6 +1234,7 @@ export class SyncEngine {
     }
 
     runtime.queue.push(job);
+    this.ensureSyncDb().upsertQueuedJob(this.toQueueItem(job));
     this.emitJobEvent("sync.job_queued", job);
     return { lane, status: "queued", jobId: job.jobId };
   }
@@ -1083,9 +1258,11 @@ export class SyncEngine {
     runtime.workerPromise = (async () => {
       try {
         while (runtime.activeJob || runtime.queue.length > 0) {
+          if (this.shuttingDown) break;
           if (!runtime.activeJob) {
             const next = runtime.queue.shift();
             if (!next) break;
+            this.ensureSyncDb().deleteQueuedJob(next.jobId);
             this.activateJob(runtime, next);
           }
           const job = runtime.activeJob!;
@@ -1095,7 +1272,9 @@ export class SyncEngine {
         }
       } finally {
         runtime.workerPromise = null;
-        if (runtime.activeJob || runtime.queue.length > 0) {
+        if (this.shuttingDown) {
+          this.maybeResolveIdleWaiters();
+        } else if (runtime.activeJob || runtime.queue.length > 0) {
           this.startLaneWorker(lane);
         } else {
           this.maybeResolveIdleWaiters();
@@ -1106,7 +1285,10 @@ export class SyncEngine {
 
   private isAllIdle(): boolean {
     for (const runtime of this.lanes.values()) {
-      if (runtime.activeJob || runtime.queue.length > 0 || runtime.workerPromise) {
+      if (runtime.activeJob || runtime.workerPromise) {
+        return false;
+      }
+      if (!this.shuttingDown && runtime.queue.length > 0) {
         return false;
       }
     }
@@ -1190,6 +1372,103 @@ export class SyncEngine {
       cancelledAny = true;
     }
     return cancelledAny;
+  }
+
+  /**
+   * Graceful server shutdown: persist the currently running job ahead of the
+   * lane queue, abort in-flight work without draining auto-retries to manual,
+   * and stop workers from claiming new jobs.
+   */
+  prepareShutdown(): void {
+    this.shuttingDown = true;
+    const db = this.ensureSyncDb();
+    for (const lane of ["web", "wenku"] as const) {
+      const runtime = this.getLane(lane);
+      const active = runtime.activeJob;
+      if (active && (active.status === "running" || active.status === "paused")) {
+        const toPersist: SyncQueueItemDto[] = [];
+        const seen = new Set<string>();
+        const add = (job: EngineJob): void => {
+          if (seen.has(job.jobId)) return;
+          seen.add(job.jobId);
+          toPersist.push(this.toQueueItem(job));
+        };
+        // Only re-queue the active job if it has not yet finished its main pass;
+        // synthetic retry-only jobs or jobs already in "retrying" phase resume
+        // directly from persisted `sync_auto_retry` rows on restart.
+        if (!active.retryOnly && active.phase !== "retrying") {
+          add(active);
+        }
+        for (const job of runtime.queue) add(job);
+        db.replaceLaneQueue(lane, toPersist);
+        active.paused = false;
+        const waiters = active.resumeWaiters.splice(0);
+        for (const resolve of waiters) resolve();
+        active.controller.abort();
+      } else if (runtime.queue.length > 0) {
+        db.replaceLaneQueue(
+          lane,
+          runtime.queue.map((job) => this.toQueueItem(job)),
+        );
+      }
+    }
+  }
+
+  private createRetryDrainJob(lane: SyncLane, mode: SyncMode): EngineJob {
+    const createdAt = this.nowIso();
+    return {
+      jobId: `sync_${crypto.randomUUID()}`,
+      lane,
+      scope: "book",
+      targetId: null,
+      mode,
+      trigger: "scheduled",
+      status: "queued",
+      phase: "idle",
+      queuedAt: createdAt,
+      startedAt: createdAt,
+      finishedAt: null,
+      booksChecked: 0,
+      booksTotal: 0,
+      booksUpdated: 0,
+      chaptersDownloaded: 0,
+      volumesMerged: 0,
+      currentBookKey: null,
+      currentBookTitle: null,
+      currentBookStage: null,
+      currentUnitDone: 0,
+      currentUnitTotal: 0,
+      errorMessage: null,
+      warningsCount: 0,
+      controller: new AbortController(),
+      paused: false,
+      cancelRequested: false,
+      resumeWaiters: [],
+      lastProgressEmitMs: 0,
+      lastProgressSignature: null,
+      retryOnly: true,
+    };
+  }
+
+  /**
+   * Resume persisted lane queues and auto-retry queues on startup. Only called
+   * explicitly (server boot / tests that verify startup resumption).
+   */
+  resumePersistedQueues(): void {
+    for (const lane of ["web", "wenku"] as const) {
+      const runtime = this.getLane(lane);
+      if (runtime.activeJob) continue;
+      if (runtime.queue.length > 0) {
+        this.startLaneWorker(lane);
+        continue;
+      }
+      if (runtime.autoRetryQueue.length > 0) {
+        const mode = runtime.autoRetryQueue[0].mode;
+        const job = this.createRetryDrainJob(lane, mode);
+        this.activateJob(runtime, job);
+        this.startLaneWorker(lane);
+      }
+    }
   }
 
   getSnapshot(): SyncStateSnapshotDto {
@@ -1304,14 +1583,20 @@ export class SyncEngine {
         });
       }
     }
-    if (job.cancelRequested || signal.aborted) {
-      if (runtime.autoRetryQueue.length > 0) {
-        await this.drainAutoRetryQueueToManual(job, runtime);
-      }
+    if (
+      !this.shuttingDown && (job.cancelRequested || signal.aborted) &&
+      runtime.autoRetryQueue.length > 0
+    ) {
+      await this.drainAutoRetryQueueToManual(job, runtime);
     }
   }
 
   private async finalizeJob(job: EngineJob): Promise<void> {
+    if (this.shuttingDown) {
+      const runtime = this.getLane(job.lane);
+      if (runtime.activeJob === job) runtime.activeJob = null;
+      return;
+    }
     if (job.phase !== "idle") {
       this.setPhase(job, "idle");
     }
@@ -1333,6 +1618,11 @@ export class SyncEngine {
       errorMessage: job.errorMessage,
     };
     this.history = [record, ...this.history].slice(0, MAX_HISTORY);
+    try {
+      this.ensureSyncDb().insertHistory(record, MAX_HISTORY);
+    } catch {
+      // History mirroring to SQLite must not break job finalization.
+    }
     try {
       let nextHistory: SyncRunRecord[] = this.history;
       await this.mutateSyncStatus((disk) => {
@@ -1410,6 +1700,7 @@ export class SyncEngine {
     } else {
       runtime.autoRetryQueue.push(item);
     }
+    this.ensureSyncDb().upsertAutoRetry(this.toPersistedAutoRetryRow(item));
     this.emitRetryUpdated();
     return item;
   }
@@ -1440,9 +1731,10 @@ export class SyncEngine {
       existing.lastErrorCode = code;
       existing.lastErrorMessage = message;
       existing.lastFailedAt = nowIso;
+      this.ensureSyncDb().upsertManualRetry({ ...existing });
       return;
     }
-    this.manualRetryQueue.push({
+    const item: ManualRetryItem = {
       bookKey: entry.bookKey,
       lane: entry.lane,
       title: entry.title,
@@ -1452,7 +1744,9 @@ export class SyncEngine {
       lastErrorMessage: message,
       firstFailedAt: entry.failedAt || nowIso,
       lastFailedAt: nowIso,
-    });
+    };
+    this.manualRetryQueue.push(item);
+    this.ensureSyncDb().upsertManualRetry({ ...item });
   }
 
   private removeManualRetryEntry(bookKey: string): boolean {
@@ -1461,6 +1755,7 @@ export class SyncEngine {
     );
     if (index < 0) return false;
     this.manualRetryQueue.splice(index, 1);
+    this.ensureSyncDb().deleteManualRetry(bookKey);
     return true;
   }
 
@@ -1470,6 +1765,7 @@ export class SyncEngine {
   ): Promise<void> {
     if (runtime.autoRetryQueue.length === 0) return;
     const items = runtime.autoRetryQueue.splice(0);
+    this.ensureSyncDb().deleteAutoRetryByLane(runtime.lane);
     for (const item of items) {
       this.upsertManualRetryItem(
         item,
@@ -1478,6 +1774,19 @@ export class SyncEngine {
       );
     }
     await this.persistManualRetryQueue(job);
+    this.emitRetryUpdated();
+  }
+
+  private clearAutoRetryOnSuccess(
+    runtime: LaneRuntime,
+    bookKey: string,
+  ): void {
+    const idx = runtime.autoRetryQueue.findIndex((item) =>
+      item.bookKey === bookKey
+    );
+    if (idx < 0) return;
+    runtime.autoRetryQueue.splice(idx, 1);
+    this.ensureSyncDb().deleteAutoRetry(bookKey);
     this.emitRetryUpdated();
   }
 
@@ -1508,6 +1817,12 @@ export class SyncEngine {
       favoredIds: new Set(),
       folderTitlesByBook: new Map(),
     };
+    if (job.retryOnly) {
+      this.setPhase(job, "retrying");
+      const runtime = this.getLane(job.lane);
+      await this.processAutoRetryQueue(job, runtime, context, signal);
+      return;
+    }
     const targets: SyncTarget[] = [];
     const seen = new Set<string>();
 
@@ -1550,11 +1865,26 @@ export class SyncEngine {
       };
 
       if (job.lane === "web") {
+        const settings = await this.store.readSettings();
+        const disabledWeb = new Set(
+          settings.sync.disabledRemoteWebFolders ?? [],
+        );
         for (const folder of favoredWeb) {
           if (
             !folder || typeof folder.id !== "string" ||
             folder.id.length === 0
           ) {
+            continue;
+          }
+          if (disabledWeb.has(folder.id)) {
+            this.appendLog(
+              job,
+              "info",
+              `Skipped disabled remote Web folder ${folder.id}${
+                folder.title ? ` (${folder.title})` : ""
+              }`,
+              { code: "REMOTE_FOLDER_DISABLED" },
+            );
             continue;
           }
           const list = await this.runDiscoveryWithRetry(
@@ -1588,11 +1918,26 @@ export class SyncEngine {
           }
         }
       } else {
+        const settings = await this.store.readSettings();
+        const disabledWenku = new Set(
+          settings.sync.disabledRemoteWenkuFolders ?? [],
+        );
         for (const folder of favoredWenku) {
           if (
             !folder || typeof folder.id !== "string" ||
             folder.id.length === 0
           ) {
+            continue;
+          }
+          if (disabledWenku.has(folder.id)) {
+            this.appendLog(
+              job,
+              "info",
+              `Skipped disabled remote Wenku folder ${folder.id}${
+                folder.title ? ` (${folder.title})` : ""
+              }`,
+              { code: "REMOTE_FOLDER_DISABLED" },
+            );
             continue;
           }
           const list = await this.runDiscoveryWithRetry(
@@ -1716,14 +2061,30 @@ export class SyncEngine {
         : this.processWenkuBook(job, target, mode, context, signal);
 
     let consecutiveBookFailures = 0;
-    for (let i = 0; i < targets.length; i++) {
+    let circuitTripped = false;
+    const workerWakeups: Array<() => void> = [];
+    const wakeWorkers = (): void => {
+      const waiters = workerWakeups.splice(0);
+      for (const resolve of waiters) resolve();
+    };
+
+    const tripCircuitBreaker = async (): Promise<never> => {
+      await this.drainAutoRetryQueueToManual(job, runtime);
+      this.appendLog(job, "error", CIRCUIT_BREAKER_MESSAGE, {
+        code: "CIRCUIT_BREAKER",
+      });
+      throw new Error(CIRCUIT_BREAKER_MESSAGE);
+    };
+
+    const handleTarget = async (target: SyncTarget): Promise<void> => {
       await this.waitIfPaused(job, signal);
       this.throwIfAborted(signal);
-      const target = targets[i];
       try {
         const outcome = await runBook(target, job.mode);
         if (outcome.kind === "success") {
           consecutiveBookFailures = 0;
+          wakeWorkers();
+          this.clearAutoRetryOnSuccess(runtime, target.bookKey);
           await this.clearManualRetryOnSuccess(job, target.bookKey);
         } else if (outcome.kind === "partial_failure") {
           this.upsertAutoRetryItem(
@@ -1754,7 +2115,7 @@ export class SyncEngine {
             bookKey: target.bookKey,
             code: "NSFW_ACCOUNT_TOO_YOUNG",
           });
-          continue;
+          return;
         }
         if (code === "NOT_FOUND") {
           const message = `Remote book not found (${target.bookKey}); skipped`;
@@ -1770,7 +2131,7 @@ export class SyncEngine {
             "NOT_FOUND",
             errorMessage(err),
           );
-          continue;
+          return;
         }
         consecutiveBookFailures += 1;
         const message = errorMessage(err);
@@ -1792,14 +2153,73 @@ export class SyncEngine {
           message,
         );
         if (consecutiveBookFailures >= CIRCUIT_BREAKER_THRESHOLD) {
-          await this.drainAutoRetryQueueToManual(job, runtime);
-          this.appendLog(job, "error", CIRCUIT_BREAKER_MESSAGE, {
-            code: "CIRCUIT_BREAKER",
-          });
-          throw new Error(CIRCUIT_BREAKER_MESSAGE);
+          circuitTripped = true;
+          wakeWorkers();
         }
       } finally {
-        job.booksChecked = i + 1;
+        job.booksChecked += 1;
+      }
+    };
+
+    const webConcurrency = job.lane === "web"
+      ? await this.resolveWebConcurrency()
+      : 1;
+    if (job.lane === "web" && targets.length > 1 && webConcurrency > 1) {
+      let cursor = 0;
+      let activeWorkers = 0;
+      const worker = async (): Promise<void> => {
+        for (;;) {
+          if (circuitTripped || signal.aborted || job.cancelRequested) break;
+          await this.waitIfPaused(job, signal);
+          this.throwIfAborted(signal);
+          for (;;) {
+            if (circuitTripped || signal.aborted || job.cancelRequested) {
+              return;
+            }
+            if (cursor >= targets.length) return;
+            if (consecutiveBookFailures > 0 && activeWorkers > 0) {
+              const gate = new Promise<void>((resolve) => {
+                workerWakeups.push(resolve);
+              });
+              try {
+                await this.awaitAbortable(gate, signal);
+              } catch (err) {
+                wakeWorkers();
+                throw err;
+              }
+              if (circuitTripped || signal.aborted || job.cancelRequested) {
+                return;
+              }
+              continue;
+            }
+            const target = targets[cursor++];
+            activeWorkers += 1;
+            try {
+              await handleTarget(target);
+            } finally {
+              activeWorkers -= 1;
+              wakeWorkers();
+            }
+            break;
+          }
+        }
+      };
+      const workerCount = Math.min(webConcurrency, targets.length);
+      const settled = await Promise.allSettled(
+        Array.from({ length: workerCount }, () => worker()),
+      );
+      for (const result of settled) {
+        if (result.status === "rejected") throw result.reason;
+      }
+      if (circuitTripped) {
+        await tripCircuitBreaker();
+      }
+    } else {
+      for (const target of targets) {
+        await handleTarget(target);
+        if (circuitTripped) {
+          await tripCircuitBreaker();
+        }
       }
     }
 
@@ -1880,6 +2300,7 @@ export class SyncEngine {
         ) {
           const idx = runtime.autoRetryQueue.indexOf(item);
           if (idx >= 0) runtime.autoRetryQueue.splice(idx, 1);
+          this.ensureSyncDb().deleteAutoRetry(item.bookKey);
           const message = `NSFW age restriction for ${item.target.bookKey}`;
           this.emitItemWarning(
             job,
@@ -1906,6 +2327,7 @@ export class SyncEngine {
       ) {
         const idx = runtime.autoRetryQueue.indexOf(item);
         if (idx >= 0) runtime.autoRetryQueue.splice(idx, 1);
+        this.ensureSyncDb().deleteAutoRetry(item.bookKey);
         const manualRemoved = this.removeManualRetryEntry(item.bookKey);
         this.appendLog(
           job,
@@ -1932,6 +2354,7 @@ export class SyncEngine {
         ).toISOString();
         item.lastErrorCode = code;
         item.lastErrorMessage = message;
+        this.ensureSyncDb().upsertAutoRetry(this.toPersistedAutoRetryRow(item));
         this.appendLog(
           job,
           "warn",
@@ -1943,6 +2366,7 @@ export class SyncEngine {
         const idx = runtime.autoRetryQueue.indexOf(item);
         if (idx >= 0) runtime.autoRetryQueue.splice(idx, 1);
         this.upsertManualRetryItem(item, code, message);
+        this.ensureSyncDb().deleteAutoRetry(item.bookKey);
         await this.persistManualRetryQueue(job);
         this.emitRetryUpdated();
         this.appendLog(
@@ -2360,6 +2784,12 @@ export class SyncEngine {
       const dirtyByPack = new Map<number, ChapterJsonlRecord[]>();
       let dirtyCount = 0;
       let lastFlushAt = this.nowDate().getTime();
+      let packWriteChain: Promise<void> = Promise.resolve();
+      const enqueuePackWrite = <T>(fn: () => Promise<T>): Promise<T> => {
+        const run = packWriteChain.then(fn, fn);
+        packWriteChain = run.then(() => {}, () => {});
+        return run;
+      };
 
       const flushDirtyPacks = async (): Promise<void> => {
         if (dirtyByPack.size === 0) return;
@@ -2500,44 +2930,104 @@ export class SyncEngine {
         };
 
         const packNo = Math.floor(seq / WEB_PACK_MAX_CHAPTERS);
-        if (dirtyByPack.size > 0 && !dirtyByPack.has(packNo)) {
-          await flushDirtyPacks();
-        }
-        let records = dirtyByPack.get(packNo);
-        if (!records) {
-          records = [];
-          dirtyByPack.set(packNo, records);
-        }
-        records.push(record);
-        dirtyCount += 1;
-        chaptersDownloaded += 1;
-        blobState.set(cid, { hasGpt, hasSakura });
+        return await enqueuePackWrite(async () => {
+          if (dirtyByPack.size >= 4 && !dirtyByPack.has(packNo)) {
+            await flushDirtyPacks();
+          }
+          let records = dirtyByPack.get(packNo);
+          if (!records) {
+            records = [];
+            dirtyByPack.set(packNo, records);
+          }
+          records.push(record);
+          dirtyCount += 1;
+          chaptersDownloaded += 1;
+          blobState.set(cid, { hasGpt, hasSakura });
 
-        const elapsed = this.nowDate().getTime() - lastFlushAt;
-        if (dirtyCount >= this.flushChapterBatchSize || elapsed >= this.flushIntervalMs) {
-          await flushDirtyPacks();
-        }
-        return { hasGpt, hasSakura };
+          const elapsed = this.nowDate().getTime() - lastFlushAt;
+          if (
+            dirtyCount >= this.flushChapterBatchSize ||
+            elapsed >= this.flushIntervalMs
+          ) {
+            await flushDirtyPacks();
+          }
+          return { hasGpt, hasSakura };
+        });
+      };
+
+      const webConcurrency = await this.resolveWebConcurrency();
+      const runChapterBatch = async (
+        cids: readonly string[],
+        concurrency: number,
+        onResult?: (
+          result: { hasGpt: boolean; hasSakura: boolean } | null,
+          cid: string,
+        ) => void,
+      ): Promise<void> => {
+        if (cids.length === 0) return;
+        const workerCount = Math.min(
+          Math.max(1, Math.trunc(concurrency)),
+          cids.length,
+        );
+        let cursor = 0;
+        let hasError = false;
+        let firstError: unknown = null;
+        const recordError = (err: unknown): void => {
+          if (!hasError) {
+            hasError = true;
+            firstError = err;
+          }
+        };
+        const worker = async (): Promise<void> => {
+          try {
+            for (;;) {
+              if (hasError) break;
+              await this.waitIfPaused(job, signal);
+              this.throwIfAborted(signal);
+              if (hasError) break;
+              if (cursor >= cids.length) break;
+              const cid = cids[cursor++];
+              const result = await fetchChapter(cid);
+              if (onResult) onResult(result, cid);
+            }
+          } catch (err) {
+            recordError(err);
+          }
+        };
+        await Promise.allSettled(
+          Array.from({ length: workerCount }, () => worker()),
+        );
+        if (hasError) throw firstError;
       };
 
       if (mode === "force_full") {
         lastTotalUnits = remoteTocChapterIds.length;
         let done = 0;
-        for (const cid of remoteTocChapterIds) {
-          await this.waitIfPaused(job, signal);
-          this.throwIfAborted(signal);
-          this.updateBookProgress(job, {
-            bookKey,
-            title: bookTitle,
-            stage: "chapters",
-            completedUnits: done,
-            totalUnits: lastTotalUnits,
-          });
-          await fetchChapter(cid);
-          done += 1;
-          lastCompletedUnits = done;
-        }
-        await flushDirtyPacks();
+        await this.waitIfPaused(job, signal);
+        this.throwIfAborted(signal);
+        this.updateBookProgress(job, {
+          bookKey,
+          title: bookTitle,
+          stage: "chapters",
+          completedUnits: 0,
+          totalUnits: lastTotalUnits,
+        });
+        await runChapterBatch(
+          remoteTocChapterIds,
+          webConcurrency,
+          () => {
+            done += 1;
+            lastCompletedUnits = done;
+            this.updateBookProgress(job, {
+              bookKey,
+              title: bookTitle,
+              stage: "chapters",
+              completedUnits: done,
+              totalUnits: lastTotalUnits,
+            });
+          },
+        );
+        await enqueuePackWrite(flushDirtyPacks);
       } else if (gptOutlinePresent || sakuraOutlinePresent) {
         const toFetch: string[] = [];
         for (const cid of remoteTocChapterIds) {
@@ -2578,9 +3068,18 @@ export class SyncEngine {
         }
         lastTotalUnits = toFetch.length;
         let done = 0;
-        for (const cid of toFetch) {
-          await this.waitIfPaused(job, signal);
-          this.throwIfAborted(signal);
+        if (toFetch.length > 0) {
+          this.updateBookProgress(job, {
+            bookKey,
+            title: bookTitle,
+            stage: "chapters",
+            completedUnits: 0,
+            totalUnits: lastTotalUnits,
+          });
+        }
+        await runChapterBatch(toFetch, webConcurrency, () => {
+          done += 1;
+          lastCompletedUnits = done;
           this.updateBookProgress(job, {
             bookKey,
             title: bookTitle,
@@ -2588,18 +3087,24 @@ export class SyncEngine {
             completedUnits: done,
             totalUnits: lastTotalUnits,
           });
-          await fetchChapter(cid);
-          done += 1;
-          lastCompletedUnits = done;
-        }
-        await flushDirtyPacks();
+        });
+        await enqueuePackWrite(flushDirtyPacks);
       } else if (mode === "check_retranslations") {
         const toFetch = [...remoteTocChapterIds];
         lastTotalUnits = toFetch.length;
         let done = 0;
-        for (const cid of toFetch) {
-          await this.waitIfPaused(job, signal);
-          this.throwIfAborted(signal);
+        if (toFetch.length > 0) {
+          this.updateBookProgress(job, {
+            bookKey,
+            title: bookTitle,
+            stage: "chapters",
+            completedUnits: 0,
+            totalUnits: lastTotalUnits,
+          });
+        }
+        await runChapterBatch(toFetch, webConcurrency, () => {
+          done += 1;
+          lastCompletedUnits = done;
           this.updateBookProgress(job, {
             bookKey,
             title: bookTitle,
@@ -2607,11 +3112,8 @@ export class SyncEngine {
             completedUnits: done,
             totalUnits: lastTotalUnits,
           });
-          await fetchChapter(cid);
-          done += 1;
-          lastCompletedUnits = done;
-        }
-        await flushDirtyPacks();
+        });
+        await enqueuePackWrite(flushDirtyPacks);
       } else {
         // Frontier fallback (both translate outlines unavailable).
         let localGptCount = 0;
@@ -2626,26 +3128,36 @@ export class SyncEngine {
         const initialMissing = remoteTocChapterIds.filter((cid) => !localBlobs.has(cid));
         lastTotalUnits = remoteTocChapterIds.length;
         let done = 0;
-
-        for (const cid of initialMissing) {
-          await this.waitIfPaused(job, signal);
-          this.throwIfAborted(signal);
+        for (const cid of initialMissing) attempted.add(cid);
+        if (initialMissing.length > 0) {
           this.updateBookProgress(job, {
             bookKey,
             title: bookTitle,
             stage: "chapters",
-            completedUnits: done,
+            completedUnits: 0,
             totalUnits: lastTotalUnits,
           });
-          attempted.add(cid);
-          const result = await fetchChapter(cid);
-          done += 1;
-          lastCompletedUnits = done;
-          if (result) {
-            if (result.hasGpt && gptDeficit > 0) gptDeficit -= 1;
-            if (result.hasSakura && sakuraDeficit > 0) sakuraDeficit -= 1;
-          }
         }
+
+        await runChapterBatch(
+          initialMissing,
+          webConcurrency,
+          (result) => {
+            done += 1;
+            lastCompletedUnits = done;
+            this.updateBookProgress(job, {
+              bookKey,
+              title: bookTitle,
+              stage: "chapters",
+              completedUnits: done,
+              totalUnits: lastTotalUnits,
+            });
+            if (result) {
+              if (result.hasGpt && gptDeficit > 0) gptDeficit -= 1;
+              if (result.hasSakura && sakuraDeficit > 0) sakuraDeficit -= 1;
+            }
+          },
+        );
 
         while (gptDeficit > 0 || sakuraDeficit > 0) {
           let nextCid: string | null = null;
@@ -2685,7 +3197,7 @@ export class SyncEngine {
             }
           }
         }
-        await flushDirtyPacks();
+        await enqueuePackWrite(flushDirtyPacks);
       }
     }
 

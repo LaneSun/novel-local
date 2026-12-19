@@ -132,7 +132,7 @@ export function TypographicCover(props: TypographicCoverProps) {
                   ? "line-clamp-2 text-[7.5px] leading-[1.3]"
                   : "line-clamp-4 text-[13px] leading-[1.32] sm:text-[15px]"
               }`}
-              style={{ "font-family": "var(--font-serif)" }}
+              style={{ "font-family": "var(--font-sans)" }}
             >
               {props.title}
             </div>
@@ -142,7 +142,7 @@ export function TypographicCover(props: TypographicCoverProps) {
             <div
               class="overflow-hidden font-medium text-[13px] sm:text-[14.5px]"
               style={{
-                "font-family": "var(--font-serif)",
+                "font-family": "var(--font-sans)",
                 "writing-mode": "vertical-rl",
                 "text-orientation": "mixed",
                 "line-height": "1.42",

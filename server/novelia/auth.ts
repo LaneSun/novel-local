@@ -541,6 +541,24 @@ export class NoveliaAuthManager {
     return tracked;
   }
 
+  async warmup(): Promise<boolean> {
+    const creds = await this.ensureCredentials();
+    if (!creds) return false;
+    const nowSec = Date.now() / 1000;
+    if (
+      this.accessToken !== null &&
+      (this.accessExp === null || nowSec < this.accessExp - 120)
+    ) {
+      return true;
+    }
+    try {
+      await this.getAccessToken();
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   async testAndReload(): Promise<AuthStatusDto> {
     const previousUsername = this.credentials?.username ?? null;
     const previousPassword = this.credentials?.password.reveal() ?? null;
@@ -593,6 +611,33 @@ export class NoveliaAuthManager {
   async getStatus(): Promise<AuthStatusDto> {
     if (!this.credentialsLoaded) {
       await this.ensureCredentials();
+    }
+
+    if (this.authInFlight) {
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      try {
+        await Promise.race([
+          this.authInFlight.catch(() => {}),
+          new Promise<void>((resolve) => {
+            timer = setTimeout(resolve, 5000);
+          }),
+        ]);
+      } finally {
+        if (timer !== null) clearTimeout(timer);
+      }
+    }
+
+    const restoreNowSec = Date.now() / 1000;
+    const tokenMissingOrExpired = this.accessToken === null ||
+      (this.accessExp !== null && restoreNowSec >= this.accessExp);
+    if (
+      this.credentials !== null &&
+      tokenMissingOrExpired &&
+      this.lastErrorCode === null &&
+      this.refreshToken !== null &&
+      (this.refreshExp === null || restoreNowSec < this.refreshExp - 300)
+    ) {
+      await this.getAccessToken().catch(() => {});
     }
 
     const configured = this.credentials !== null;

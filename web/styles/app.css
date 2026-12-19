@@ -204,13 +204,13 @@
 }
 
 .editorial-title {
-  font-family: var(--font-serif);
+  font-family: var(--font-sans);
   letter-spacing: -0.015em;
   line-height: 1.28;
 }
 
 .font-editorial {
-  font-family: var(--font-serif);
+  font-family: var(--font-sans);
 }
 
 .font-ui {

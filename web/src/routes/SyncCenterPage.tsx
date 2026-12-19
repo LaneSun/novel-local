@@ -26,6 +26,7 @@ import type {
   SyncTriggerRequest,
 } from "@shared/api.ts";
 import type { SyncLane, SyncLaneFilter } from "@shared/models.ts";
+import { RemoteFoldersSyncPanel } from "../components/sync/RemoteFoldersSyncPanel.tsx";
 import { useSyncStore } from "../stores/sync.ts";
 
 const PHASE_LABELS: Record<SyncJobSummaryDto["phase"], string> = {
@@ -869,6 +870,20 @@ export function SyncCenterPage() {
         <div class="mt-3 grid grid-cols-1 gap-4 md:grid-cols-2">
           <SyncLaneCard lane="web" snapshot={webLane()} />
           <SyncLaneCard lane="wenku" snapshot={wenkuLane()} />
+        </div>
+      </section>
+
+      <section class="mt-6 border-b border-[var(--border-hairline)] pb-6">
+        <div class="flex flex-wrap items-baseline justify-between gap-2">
+          <h2 class="editorial-title text-[17px] font-medium text-[var(--ink-primary)]">
+            在线收藏集同步控制
+          </h2>
+          <span class="text-[11px] text-[var(--ink-muted)]">
+            按在线收藏集单独开关全库同步
+          </span>
+        </div>
+        <div class="mt-3">
+          <RemoteFoldersSyncPanel compact />
         </div>
       </section>
 
