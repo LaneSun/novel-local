@@ -65,7 +65,7 @@ export async function startServer(
   });
 
   try {
-    await store.ensureInitialized();
+    await store.ensureInitialized({ sweepAllTmp: true });
     await rebuilder.startupBoot();
     await syncEngine.initHistory();
     const settings = await store.readSettings();
@@ -129,7 +129,19 @@ export async function startServer(
       // Ignore cancel failures during shutdown.
     }
     try {
-      await server.shutdown();
+      events.closeAll();
+    } catch {
+      // Ignore SSE close failures during shutdown.
+    }
+    try {
+      let graceTimer: ReturnType<typeof setTimeout> | null = null;
+      await Promise.race([
+        server.shutdown(),
+        new Promise<void>((resolve) => {
+          graceTimer = setTimeout(resolve, 2000);
+        }),
+      ]);
+      if (graceTimer !== null) clearTimeout(graceTimer);
     } catch {
       // Ignore server shutdown failures.
     }

@@ -586,6 +586,7 @@ Deno.test("store: initialization, settings LWW, folders CRUD, progress and delet
       lastScheduledRunAt: null,
       nextScheduledRunAt: null,
       history: [],
+      manualRetryQueue: [],
     });
     const syncStatus: SyncStatusDiskState = {
       schemaVersion: 1,
@@ -605,6 +606,7 @@ Deno.test("store: initialization, settings LWW, folders CRUD, progress and delet
         warningsCount: 0,
         errorMessage: null,
       }],
+      manualRetryQueue: [],
     };
     await store.writeSyncStatus(syncStatus);
     assert.deepEqual(await store.readSyncStatus(), syncStatus);
@@ -890,5 +892,67 @@ Deno.test("store: cover resolution, traversal rejection, and mime types", async 
     assert.equal(store.mimeTypeForExt(".avif"), "image/avif");
     assert.equal(store.mimeTypeForExt(".svg"), "image/svg+xml");
     assert.equal(store.mimeTypeForExt(".bmp"), "application/octet-stream");
+  });
+});
+
+Deno.test("regressions: idempotent pure-ASCII safePathSegment, live ensureInitialized preserves fresh .tmp, updateSyncStatus preserves manualRetryQueue", async () => {
+  await withTempDir(async (root) => {
+    // 1. Japanese long Wenku volume names must produce pure [a-z0-9._-] without % and stay 100% idempotent.
+    const jpVol1 =
+      "城塞幼女シルヴィア ～実は万能な生活魔術を使って見捨てられた都市を発展させます～ 1【電子限定おまけ付き】 (GCノベルズ) ";
+    const jpVol2 =
+      "城塞幼女シルヴィア ～実は万能な生活魔術を使って見捨てられた都市を発展させます～ 2【電子限定おまけ付き】 (GCノベルズ) ";
+    const seg1 = safePathSegment(jpVol1);
+    const seg2 = safePathSegment(jpVol2);
+    assert.match(seg1, /^[a-z0-9._-]+$/);
+    assert.match(seg2, /^[a-z0-9._-]+$/);
+    assert.equal(seg1.includes("%"), false);
+    assert.equal(safePathSegment(seg1), seg1);
+    assert.notEqual(seg1, seg2);
+    assert.notEqual(safePathSegment("Novel"), safePathSegment("novel"));
+
+    // 2. Second ensureInitialized() during live runtime must never delete fresh in-flight .tmp files.
+    const dataRoot = join(root, "data");
+    const store = new NovelStore({ dataRoot, cacheDir: join(root, "cache") });
+    await store.ensureInitialized({ sweepAllTmp: true });
+    const inFlightTmp = join(tmpDir(dataRoot), "in-flight.tmp");
+    const staleTmp = join(tmpDir(dataRoot), "stale.tmp");
+    await Deno.writeTextFile(inFlightTmp, "writing");
+    await Deno.writeTextFile(staleTmp, "old");
+    const oldTime = new Date(Date.now() - 30 * 60 * 1000);
+    await Deno.utime(staleTmp, oldTime, oldTime);
+
+    await store.ensureInitialized();
+    assert.equal(await exists(inFlightTmp), true);
+    assert.equal(await exists(staleTmp), false);
+
+    // 3. updateSyncStatus / readSyncStatus preserves manualRetryQueue across scheduler updates.
+    await store.writeSyncStatus({
+      schemaVersion: 1,
+      lastScheduledRunAt: null,
+      nextScheduledRunAt: null,
+      history: [],
+      manualRetryQueue: [
+        {
+          bookKey: "web:syosetu:n1",
+          lane: "web",
+          title: "Test",
+          mode: "delta",
+          attempts: 3,
+          firstFailedAt: "2026-01-01T00:00:00.000Z",
+          lastFailedAt: "2026-01-01T00:01:00.000Z",
+          lastErrorCode: "NETWORK",
+          lastErrorMessage: "timeout",
+        },
+      ],
+    });
+    await store.updateSyncStatus((disk) => ({
+      ...disk,
+      nextScheduledRunAt: "2026-01-02T00:00:00.000Z",
+    }));
+    const after = await store.readSyncStatus();
+    assert.equal(after.nextScheduledRunAt, "2026-01-02T00:00:00.000Z");
+    assert.equal(after.manualRetryQueue?.length, 1);
+    assert.equal(after.manualRetryQueue?.[0].bookKey, "web:syosetu:n1");
   });
 });

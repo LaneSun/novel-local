@@ -117,16 +117,13 @@ export class SyncScheduler {
     nextRunIso: string | null,
     lastRunIso?: string | null,
   ): Promise<void> {
-    const disk = await this.store.readSyncStatus();
-    const last = lastRunIso !== undefined
-      ? lastRunIso
-      : (disk.lastScheduledRunAt ?? null);
-    await this.store.writeSyncStatus({
-      schemaVersion: 1,
-      lastScheduledRunAt: last,
+    await this.store.updateSyncStatus((disk) => ({
+      ...disk,
+      lastScheduledRunAt: lastRunIso !== undefined
+        ? lastRunIso
+        : (disk.lastScheduledRunAt ?? null),
       nextScheduledRunAt: nextRunIso,
-      history: Array.isArray(disk.history) ? disk.history : [],
-    });
+    }));
     if (lastRunIso !== undefined) {
       this.lastRunAt = lastRunIso;
     }

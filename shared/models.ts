@@ -55,28 +55,34 @@ export function parseBookKey(bookKey: string): ParsedBookKey | null {
   return null;
 }
 
-/** Deterministic lossless filesystem-safe segment (no `:`, `/`, uppercase collisions). */
+/**
+ * Deterministic, idempotent, pure ASCII `[a-z0-9._-]` filesystem-safe segment.
+ * Never emits `%` so filenames never conflict with URL percent-decoding or
+ * double-encode when `safePathSegment()` is invoked more than once.
+ */
 export function safePathSegment(raw: string): string {
   if (/^[a-z0-9._-]+$/.test(raw) && raw.length <= 120 && raw !== "." && raw !== "..") {
     return raw;
   }
-  const encoded = raw.replace(/[^a-zA-Z0-9._-]/g, (ch) => {
-    const bytes = new TextEncoder().encode(ch);
-    return Array.from(bytes, (b) => `%${b.toString(16).toUpperCase().padStart(2, "0")}`).join("");
-  });
-  const lower = encoded.toLowerCase();
-  const hasUpper = encoded !== lower;
-  let hash = 2166136261;
+  const slug = raw
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]+/g, "-")
+    .replace(/^[-.]+|[-.]+$/g, "")
+    .slice(0, 64)
+    .replace(/[-.]+$/g, "");
+  let h1 = 2166136261;
+  let h2 = 0x9e3779b9;
   for (let i = 0; i < raw.length; i++) {
-    hash ^= raw.charCodeAt(i);
-    hash = Math.imul(hash, 16777619);
+    const code = raw.charCodeAt(i);
+    h1 ^= code;
+    h1 = Math.imul(h1, 16777619);
+    h2 ^= code + Math.imul(i + 1, 0x85ebca6b);
+    h2 = Math.imul(h2, 0xc2b2ae35);
   }
-  const suffix = `_h${(hash >>> 0).toString(16).padStart(8, "0")}`;
-  const trimmed = lower.slice(0, 100);
-  if (!hasUpper && encoded.length <= 120 && trimmed !== "." && trimmed !== "..") {
-    return encoded;
-  }
-  return `${trimmed}${suffix}`;
+  const suffix = `h${(h1 >>> 0).toString(16).padStart(8, "0")}${
+    (h2 >>> 0).toString(16).padStart(8, "0")
+  }`;
+  return slug.length > 0 ? `${slug}_${suffix}` : suffix;
 }
 
 export function safeBookKeyFilename(bookKey: string): string {

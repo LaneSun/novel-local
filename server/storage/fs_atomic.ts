@@ -164,7 +164,10 @@ async function sweepStagingDirectory(stagingDir: string, now: number): Promise<n
   return removed;
 }
 
-export async function sweepTmpDir(dataRoot: string): Promise<number> {
+export async function sweepTmpDir(
+  dataRoot: string,
+  options?: { tmpMaxAgeMs?: number },
+): Promise<number> {
   const tmpRoot = join(dataRoot, ".tmp");
   let entries: Deno.DirEntry[];
   try {
@@ -175,6 +178,7 @@ export async function sweepTmpDir(dataRoot: string): Promise<number> {
   }
 
   const now = Date.now();
+  const tmpMaxAgeMs = Math.max(0, options?.tmpMaxAgeMs ?? 0);
   let removed = 0;
   for (const entry of entries) {
     const fullPath = join(tmpRoot, entry.name);
@@ -201,6 +205,18 @@ export async function sweepTmpDir(dataRoot: string): Promise<number> {
       continue;
     }
     if (entry.name.endsWith(".tmp") && !entry.isDirectory) {
+      if (tmpMaxAgeMs > 0) {
+        let stat: Deno.FileInfo;
+        try {
+          stat = await Deno.lstat(fullPath);
+        } catch (err) {
+          if (err instanceof Deno.errors.NotFound) continue;
+          throw err;
+        }
+        if (now - (stat.mtime?.getTime() ?? now) <= tmpMaxAgeMs) {
+          continue;
+        }
+      }
       try {
         await Deno.remove(fullPath);
         removed++;

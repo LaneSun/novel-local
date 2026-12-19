@@ -9,6 +9,7 @@ const KEEPALIVE_INTERVAL_MS = 15_000;
 
 export class SseEventHub {
   private readonly listeners = new Set<Listener>();
+  private readonly activeClosers = new Set<() => void>();
 
   subscribe(onEvent: Listener): () => void {
     this.listeners.add(onEvent);
@@ -25,6 +26,18 @@ export class SseEventHub {
         // Isolate listener errors so one broken subscriber never affects others.
       }
     }
+  }
+
+  /** Close all open SSE client streams immediately (used during server shutdown). */
+  closeAll(): void {
+    for (const close of Array.from(this.activeClosers)) {
+      try {
+        close();
+      } catch {
+        // Ignore stream close errors during shutdown.
+      }
+    }
+    this.activeClosers.clear();
   }
 
   createResponse(initialSnapshot: SnapshotEvent, signal?: AbortSignal): Response {
@@ -57,9 +70,10 @@ export class SseEventHub {
           }
         };
 
-        function cleanupNow(): void {
+        const cleanupNow = (): void => {
           if (closed) return;
           closed = true;
+          this.activeClosers.delete(onAbort);
           if (intervalId !== null) {
             clearInterval(intervalId);
             intervalId = null;
@@ -79,9 +93,10 @@ export class SseEventHub {
               // Ignore abort listener teardown failures.
             }
           }
-        }
+        };
 
         cleanup = cleanupNow;
+        this.activeClosers.add(onAbort);
 
         // Emit the initial snapshot immediately, then subscribe to live events.
         send(`data: ${JSON.stringify(initialSnapshot)}\n\n`);

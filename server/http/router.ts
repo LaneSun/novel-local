@@ -2090,7 +2090,7 @@ export function createAppHandler(
       sync: deps.syncEngine.getSnapshot(),
       rebuild: deps.rebuilder.getState(),
     };
-    return deps.events.createResponse(snapshot, ctx.req.signal);
+    return deps.events.createResponse(snapshot);
   };
 
   // -------------------------------------------------------------------------

@@ -636,6 +636,14 @@ Deno.test("listAllFavoredWeb and listAllFavoredWenku paginate 0-indexed pages cl
       if (url.includes("/api/user/favored-web/default?")) {
         const u = new URL(url);
         const page = u.searchParams.get("page");
+        assertEquals(
+          u.searchParams.get("provider"),
+          "kakuyomu,syosetu,novelup,hameln,pixiv,alphapolis",
+        );
+        assertEquals(u.searchParams.get("type"), "0");
+        assertEquals(u.searchParams.get("level"), "0");
+        assertEquals(u.searchParams.get("translate"), "0");
+        assertEquals(u.searchParams.get("sort"), "update");
         seenPages.push(`web:${page}`);
         if (page === "0") {
           return new Response(

@@ -526,16 +526,17 @@ export class SyncEngine {
     mutator: (disk: SyncStatusDiskState) => SyncStatusDiskState,
   ): Promise<void> {
     const run = async (): Promise<void> => {
-      const disk = await this.readSyncStatusFull();
-      const next = mutator(disk);
-      await this.store.writeSyncStatus({
-        schemaVersion: 1,
-        lastScheduledRunAt: next.lastScheduledRunAt ?? null,
-        nextScheduledRunAt: next.nextScheduledRunAt ?? null,
-        history: Array.isArray(next.history) ? next.history : [],
-        manualRetryQueue: Array.isArray(next.manualRetryQueue)
-          ? next.manualRetryQueue.map((item) => ({ ...item }))
-          : [],
+      await this.store.updateSyncStatus((disk) => {
+        const next = mutator(disk);
+        return {
+          schemaVersion: 1,
+          lastScheduledRunAt: next.lastScheduledRunAt ?? null,
+          nextScheduledRunAt: next.nextScheduledRunAt ?? null,
+          history: Array.isArray(next.history) ? next.history : [],
+          manualRetryQueue: Array.isArray(next.manualRetryQueue)
+            ? next.manualRetryQueue.map((item) => ({ ...item }))
+            : [],
+        };
       });
     };
     const chained = this.statusWriteChain.then(run, run);

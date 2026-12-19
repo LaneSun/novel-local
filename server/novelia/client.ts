@@ -169,6 +169,8 @@ export interface NoveliaClientOptions {
 
 const DEFAULT_BASE_URL = "https://n.novelia.cc";
 const DEFAULT_RETRY_DELAYS_MS = [2000, 5000, 12000, 30000];
+export const ALL_NOVELIA_WEB_PROVIDERS =
+  "kakuyomu,syosetu,novelup,hameln,pixiv,alphapolis";
 
 function createAbortError(): DOMException {
   return new DOMException("The operation was aborted.", "AbortError");
@@ -541,7 +543,7 @@ export class NoveliaClient {
     const maxPages = 10_000;
     while (page < maxPages) {
       const path = `/api/user/favored-web/${encodeURIComponent(favoredId)}` +
-        `?page=${page}&pageSize=100&sort=update`;
+        `?page=${page}&pageSize=100&query=&provider=${ALL_NOVELIA_WEB_PROVIDERS}&type=0&level=0&translate=0&sort=update`;
       const data = await this.requestJson<RemotePage<RemoteWebNovelOutline>>(path, {
         signal,
       });

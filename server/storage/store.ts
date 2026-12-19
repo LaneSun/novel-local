@@ -173,6 +173,7 @@ function createDefaultSyncStatus(): SyncStatusDiskState {
     lastScheduledRunAt: null,
     nextScheduledRunAt: null,
     history: [],
+    manualRetryQueue: [],
   };
 }
 
@@ -196,6 +197,7 @@ export class NovelStore {
   readonly cacheDir: string;
   readonly configFilePath: string | null;
   private readonly tomlSections: RawServerTomlSections;
+  private tmpSweptOnBoot = false;
   readonly mutex = new KeyedMutex();
 
   constructor(config: {
@@ -210,7 +212,9 @@ export class NovelStore {
     this.tomlSections = config.tomlSections ?? DEFAULT_SERVER_TOML_SECTIONS;
   }
 
-  async ensureInitialized(): Promise<StoreManifest> {
+  async ensureInitialized(
+    options?: { sweepAllTmp?: boolean },
+  ): Promise<StoreManifest> {
     await ensureDir(this.dataRoot);
     await Promise.all([
       ensureDir(join(this.dataRoot, "web")),
@@ -224,7 +228,13 @@ export class NovelStore {
       ensureDir(cacheThumbsDir(this.cacheDir)),
     ]);
 
-    await sweepTmpDir(this.dataRoot);
+    if (options?.sweepAllTmp || !this.tmpSweptOnBoot) {
+      await sweepTmpDir(this.dataRoot);
+      this.tmpSweptOnBoot = true;
+    } else {
+      // Never delete active in-flight `.tmp` files written by concurrent sync lanes.
+      await sweepTmpDir(this.dataRoot, { tmpMaxAgeMs: 10 * 60 * 1000 });
+    }
 
     const manifestPath = storeManifestPath(this.dataRoot);
     let manifest = await readJsonIfExists<StoreManifest>(manifestPath);
@@ -481,32 +491,63 @@ export class NovelStore {
   // Sync status
   // -------------------------------------------------------------------------
 
+  private async readSyncStatusUnlocked(): Promise<SyncStatusDiskState> {
+    const disk = await readJsonIfExists<Partial<SyncStatusDiskState>>(
+      syncStatusPath(this.dataRoot),
+    );
+    if (!disk || typeof disk !== "object") {
+      return createDefaultSyncStatus();
+    }
+    return {
+      schemaVersion: 1,
+      lastScheduledRunAt:
+        typeof disk.lastScheduledRunAt === "string"
+          ? disk.lastScheduledRunAt
+          : null,
+      nextScheduledRunAt:
+        typeof disk.nextScheduledRunAt === "string"
+          ? disk.nextScheduledRunAt
+          : null,
+      history: Array.isArray(disk.history) ? disk.history : [],
+      manualRetryQueue: Array.isArray(disk.manualRetryQueue)
+        ? disk.manualRetryQueue
+        : [],
+    };
+  }
+
   async readSyncStatus(): Promise<SyncStatusDiskState> {
     return await this.mutex.withLock("state:sync-status", async () => {
-      const disk = await readJsonIfExists<Partial<SyncStatusDiskState>>(
-        syncStatusPath(this.dataRoot),
-      );
-      if (!disk || typeof disk !== "object") {
-        return createDefaultSyncStatus();
-      }
-      return {
-        schemaVersion: 1,
-        lastScheduledRunAt:
-          typeof disk.lastScheduledRunAt === "string"
-            ? disk.lastScheduledRunAt
-            : null,
-        nextScheduledRunAt:
-          typeof disk.nextScheduledRunAt === "string"
-            ? disk.nextScheduledRunAt
-            : null,
-        history: Array.isArray(disk.history) ? disk.history : [],
-      };
+      return await this.readSyncStatusUnlocked();
     });
   }
 
   async writeSyncStatus(status: SyncStatusDiskState): Promise<void> {
     await this.mutex.withLock("state:sync-status", async () => {
       await atomicWriteJson(this.dataRoot, syncStatusPath(this.dataRoot), status);
+    });
+  }
+
+  async updateSyncStatus(
+    mutator: (current: SyncStatusDiskState) => SyncStatusDiskState,
+  ): Promise<SyncStatusDiskState> {
+    return await this.mutex.withLock("state:sync-status", async () => {
+      const current = await this.readSyncStatusUnlocked();
+      const next = mutator(current);
+      const normalized: SyncStatusDiskState = {
+        schemaVersion: 1,
+        lastScheduledRunAt: next.lastScheduledRunAt ?? null,
+        nextScheduledRunAt: next.nextScheduledRunAt ?? null,
+        history: Array.isArray(next.history) ? next.history : [],
+        manualRetryQueue: Array.isArray(next.manualRetryQueue)
+          ? next.manualRetryQueue
+          : [],
+      };
+      await atomicWriteJson(
+        this.dataRoot,
+        syncStatusPath(this.dataRoot),
+        normalized,
+      );
+      return normalized;
     });
   }
 
