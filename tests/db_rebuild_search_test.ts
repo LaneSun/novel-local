@@ -39,6 +39,7 @@ import {
   webPackPath,
   wenkuBookDir,
   wenkuMetaPath,
+  wenkuVolumeCoverPath,
   wenkuVolumeFilePath,
   wenkuVolumeMetaPath,
   wenkuVolumesDir,
@@ -649,6 +650,12 @@ function snapshotEvent(): Extract<ServerSseEvent, { type: "system.snapshot" }> {
     sync: {
       activeJob: null,
       queue: [],
+      lanes: {
+        web: { lane: "web", activeJob: null, queue: [] },
+        wenku: { lane: "wenku", activeJob: null, queue: [] },
+      },
+      autoRetryQueue: [],
+      manualRetryQueue: [],
       schedule: {
         enabled: false,
         intervalHours: 24,
@@ -1452,6 +1459,303 @@ Deno.test("in-book search: CJK lengths, ASCII case-insensitivity, literal %/_, r
       assert.ok(
         searchDb.searchBook({ bookKey: fx.webKey, query: "魔" }).totalHits > 0,
       );
+    } finally {
+      libraryDb.close();
+      searchDb.close();
+    }
+  });
+});
+
+Deno.test("cold rebuild regenerates Wenku JSONL sidecar with cover, ignores .assets, restores sections and exact search hits", async () => {
+  await withTempDir(async (root) => {
+    const fx = await createFixture(root);
+    const wenkuId = "w-test-1";
+    const volumeKey = "vol-jsonl";
+    const jsonlPath = wenkuVolumeFilePath(fx.dataRoot, wenkuId, volumeKey, "jsonl");
+
+    const convertedRecords: ChapterJsonlRecord[] = [
+      makeRecord(0, "0000.txt", {
+        volumeKey,
+        volumeTitle: "第二巻 魔王",
+        volumeTitleZh: "第二卷 魔王",
+        volumeCover: "volumes/vol-jsonl.cover.jpg",
+        titleJp: "第一話 星霜",
+        titleZh: "第一话 星霜",
+        paragraphs: ["星霜の魔法。", "光の剣。"],
+        gptParagraphs: ["星霜的魔法。", "光之剑。"],
+        sakuraParagraphs: ["星霜魔法。", "光之剑。"],
+      }),
+      makeRecord(1, "0001.txt", {
+        titleJp: "第二話 村",
+        titleZh: "第二话 村庄",
+        paragraphs: ["静かな村。", "遠い道。"],
+        gptParagraphs: null,
+        sakuraParagraphs: ["宁静的村庄。", "遥远的路。"],
+      }),
+    ];
+    await writeJsonlAtomic(fx.dataRoot, jsonlPath, convertedRecords);
+
+    const coverPath = wenkuVolumeCoverPath(
+      fx.dataRoot,
+      wenkuId,
+      volumeKey,
+      "jpg",
+    );
+    await atomicWriteBytes(
+      fx.dataRoot,
+      coverPath,
+      new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3]),
+    );
+    const assetsDir = join(
+      wenkuVolumesDir(fx.dataRoot, wenkuId),
+      `${volumeKey}.assets`,
+    );
+    const assetPath = join(assetsDir, "img-001.jpg");
+    await atomicWriteBytes(
+      fx.dataRoot,
+      assetPath,
+      new Uint8Array([0xff, 0xd8, 0xff, 0xe1, 4, 5, 6]),
+    );
+
+    const sidecarPath = wenkuVolumeMetaPath(fx.dataRoot, wenkuId, volumeKey);
+    await Deno.remove(sidecarPath);
+    assert.equal(await exists(sidecarPath), false);
+
+    let firstSidecarBytes: Uint8Array;
+    {
+      const { libraryDb, searchDb, rebuilder } = await openStack(fx);
+      try {
+        await rebuilder.startupBoot();
+        await rebuilder.waitForPhase2();
+
+        assert.equal(await exists(sidecarPath), true);
+        firstSidecarBytes = await Deno.readFile(sidecarPath);
+        const regenerated = JSON.parse(
+          new TextDecoder().decode(firstSidecarBytes),
+        ) as WenkuVolumeSidecarMeta;
+        assert.equal(regenerated.volumeKey, volumeKey);
+        assert.equal(regenerated.format, "jsonl");
+        assert.equal(regenerated.title, "第二巻 魔王");
+        assert.equal(regenerated.titleZh, "第二卷 魔王");
+        assert.equal(regenerated.coverFile, "volumes/vol-jsonl.cover.jpg");
+        assert.equal(regenerated.chapterCount, 2);
+        assert.deepEqual(regenerated.sourceCounts, {
+          total: 2,
+          gpt: 1,
+          sakura: 2,
+        });
+        assert.deepEqual(regenerated.includedLangs, ["jp", "gpt", "sakura"]);
+        assert.deepEqual(regenerated.toc, [
+          { href: "ch:0000.txt", title: "第一话 星霜" },
+          { href: "ch:0001.txt", title: "第二话 村庄" },
+        ]);
+
+        const volumes = libraryDb.getWenkuVolumes(fx.wenkuKey);
+        assert.equal(volumes.length, 3);
+        assert.equal(
+          volumes.some((v) => v.volumeKey.includes("assets")),
+          false,
+        );
+        const vol = volumes.find((v) => v.volumeKey === volumeKey);
+        assert.ok(vol);
+        assert.equal(vol.format, "jsonl");
+        assert.equal(vol.status, "ready");
+        assert.equal(vol.hasCover, true);
+        const detail = libraryDb.getWenkuVolume(fx.wenkuKey, volumeKey);
+        assert.ok(detail);
+        assert.equal(detail.coverRelPath, toRelPath(fx.dataRoot, coverPath));
+        assert.equal(detail.relPath, toRelPath(fx.dataRoot, jsonlPath));
+        assert.equal(detail.title, "第二巻 魔王");
+        assert.equal(detail.titleZh, "第二卷 魔王");
+
+        const tracked = libraryDb.getAllTrackedFiles();
+        const sidecarRel = toRelPath(fx.dataRoot, sidecarPath);
+        assert.equal(tracked.get(sidecarRel)?.kind, "wenku_volume_meta");
+        assert.equal(tracked.get(sidecarRel)?.bookKey, fx.wenkuKey);
+        const coverRel = toRelPath(fx.dataRoot, coverPath);
+        assert.equal(tracked.get(coverRel)?.kind, "wenku_volume_cover");
+        assert.equal(tracked.has(toRelPath(fx.dataRoot, assetPath)), false);
+
+        const sections = libraryDb.getJsonlSections(fx.wenkuKey, volumeKey);
+        assert.equal(sections.length, 2);
+        assert.equal(sections[0].chapterId, "0000.txt");
+        assert.equal(sections[0].titleZh, "第一话 星霜");
+        assert.equal(sections[0].hasGpt, true);
+        assert.equal(sections[0].hasSakura, true);
+        assert.equal(sections[1].chapterId, "0001.txt");
+        assert.equal(sections[1].hasGpt, false);
+        assert.equal(sections[1].hasSakura, true);
+
+        const res = searchDb.searchBook({
+          bookKey: fx.wenkuKey,
+          volumeKey,
+          query: "星霜",
+          lang: "all",
+        });
+        assert.equal(res.indexed, true);
+        assert.equal(res.totalHits, 3);
+        assert.equal(res.groups.length, 1);
+        assert.equal(res.groups[0].volumeKey, volumeKey);
+        assert.equal(res.groups[0].sectionIndex, 0);
+        assert.equal(res.groups[0].chapterId, "0000.txt");
+        assert.equal(res.groups[0].sectionTitle, "第一话 星霜");
+        assert.deepEqual(
+          res.groups[0].hits.map((hit) => hit.lang).sort(),
+          ["gpt", "jp", "sakura"],
+        );
+        for (const hit of res.groups[0].hits) {
+          assert.equal(hit.pairIndex, 0);
+          assert.equal(hit.match, "星霜");
+        }
+
+        const swordHit = searchDb.searchBook({
+          bookKey: fx.wenkuKey,
+          volumeKey,
+          query: "光之剑",
+          lang: "gpt",
+        });
+        assert.equal(swordHit.totalHits, 1);
+        assert.equal(swordHit.groups[0].hits[0].pairIndex, 1);
+
+        assert.deepEqual(await rebuilder.reconcile(), {
+          added: 0,
+          updated: 0,
+          removed: 0,
+        });
+      } finally {
+        libraryDb.close();
+        searchDb.close();
+      }
+    }
+
+    // Cold rebuild again with the cache and sidecar removed must regenerate
+    // byte-identical sidecar content.
+    await Deno.remove(fx.cacheDir, { recursive: true });
+    await Deno.remove(sidecarPath);
+    {
+      const { libraryDb, searchDb, rebuilder } = await openStack(fx);
+      try {
+        await rebuilder.startupBoot();
+        await rebuilder.waitForPhase2();
+        const secondSidecarBytes = await Deno.readFile(sidecarPath);
+        assert.deepEqual(secondSidecarBytes, firstSidecarBytes);
+      } finally {
+        libraryDb.close();
+        searchDb.close();
+      }
+    }
+  });
+});
+
+Deno.test("getWebVolumes groups multi-arc Web novels by TOC headings with accurate counts", async () => {
+  await withTempDir(async (root) => {
+    const fx = await createFixture(root);
+    const updatedWebMeta: WebNovelDiskMeta = {
+      ...fx.webMeta,
+      toc: [
+        { titleJp: "第一卷 序幕", titleZh: "第一卷 序幕", chapterId: null, createAt: null },
+        {
+          titleJp: "第一話 魔王",
+          titleZh: "第一章 魔王",
+          chapterId: "ch-0",
+          createAt: 1000,
+        },
+        {
+          titleJp: "第二話 魔界",
+          titleZh: "第二章 魔界",
+          chapterId: "ch-1",
+          createAt: 2000,
+        },
+        { titleJp: "第二卷 魔界", titleZh: "第二卷 魔界", chapterId: null, createAt: 2500 },
+        {
+          titleJp: "第三話 空白",
+          titleZh: "第三章 空白",
+          chapterId: "ch-2",
+          createAt: 3000,
+        },
+        {
+          titleJp: "第四話 未下载",
+          titleZh: "第四章 未下载",
+          chapterId: "ch-missing",
+          createAt: 4000,
+        },
+      ],
+      volumes: [
+        {
+          volumeKey: "arc-1",
+          title: "第一卷 序幕",
+          titleZh: "第一卷 序幕",
+          coverFile: "volumes/arc-1.cover.jpg",
+        },
+        {
+          volumeKey: "arc-2",
+          title: "第二卷 魔界",
+          titleZh: "第二卷 魔界",
+          coverFile: null,
+        },
+      ],
+    };
+    await fx.store.writeWebMeta(updatedWebMeta);
+
+    const { libraryDb, searchDb, rebuilder } = await openStack(fx);
+    try {
+      await rebuilder.startupBoot();
+      await rebuilder.waitForPhase2();
+
+      const groups = libraryDb.getWebVolumes(
+        fx.webKey,
+        updatedWebMeta.volumes,
+      );
+      assert.equal(groups.length, 2);
+
+      assert.equal(groups[0].volumeKey, "arc-1");
+      assert.equal(groups[0].title, "第一卷 序幕");
+      assert.equal(groups[0].titleZh, "第一卷 序幕");
+      assert.equal(groups[0].hasCover, true);
+      assert.equal(
+        groups[0].coverUrl,
+        `/api/books/${encodeURIComponent(fx.webKey)}/cover?volumeKey=${
+          encodeURIComponent("arc-1")
+        }`,
+      );
+      assert.equal(groups[0].chapterCount, 2);
+      assert.equal(groups[0].downloadedCount, 2);
+      assert.equal(groups[0].gptCount, 2);
+      assert.equal(groups[0].sakuraCount, 2);
+      assert.equal(groups[0].startTocIndex, 0);
+      assert.equal(groups[0].endTocIndex, 2);
+
+      assert.equal(groups[1].volumeKey, "arc-2");
+      assert.equal(groups[1].title, "第二卷 魔界");
+      assert.equal(groups[1].titleZh, "第二卷 魔界");
+      assert.equal(groups[1].hasCover, false);
+      assert.equal(groups[1].coverUrl, null);
+      assert.equal(groups[1].chapterCount, 2);
+      assert.equal(groups[1].downloadedCount, 1);
+      assert.equal(groups[1].gptCount, 0);
+      assert.equal(groups[1].sakuraCount, 1);
+      assert.equal(groups[1].startTocIndex, 3);
+      assert.equal(groups[1].endTocIndex, 5);
+
+      const groupsWithoutMeta = libraryDb.getWebVolumes(fx.webKey);
+      assert.equal(groupsWithoutMeta.length, 2);
+      assert.equal(groupsWithoutMeta[0].hasCover, false);
+      assert.equal(groupsWithoutMeta[0].coverUrl, null);
+      assert.equal(groupsWithoutMeta[1].chapterCount, 2);
+      assert.equal(groupsWithoutMeta[1].downloadedCount, 1);
+
+      // Web novels without heading rows return no volume groups.
+      const noHeadingsKey = makeWebBookKey("syosetu", "no-headings");
+      libraryDb.upsertWebBookMeta(
+        {
+          ...updatedWebMeta,
+          bookKey: noHeadingsKey,
+          novelId: "no-headings",
+          toc: updatedWebMeta.toc.filter((item) => !!item.chapterId),
+        },
+        "rev-no-headings",
+      );
+      assert.deepEqual(libraryDb.getWebVolumes(noHeadingsKey), []);
     } finally {
       libraryDb.close();
       searchDb.close();

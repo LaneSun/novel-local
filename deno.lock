@@ -11,6 +11,7 @@
     "npm:@tailwindcss/vite@^4.1.4": "4.3.3_vite@6.4.5",
     "npm:fflate@~0.8.2": "0.8.3",
     "npm:linkedom@~0.18.9": "0.18.13",
+    "npm:lucide-solid@0.511": "0.511.0_solid-js@1.9.21",
     "npm:solid-js@^1.9.5": "1.9.21",
     "npm:tailwindcss@^4.1.4": "4.3.3",
     "npm:typescript@*": "5.9.3",
@@ -934,6 +935,12 @@
         "yallist"
       ]
     },
+    "lucide-solid@0.511.0_solid-js@1.9.21": {
+      "integrity": "sha512-0Fmpc7+nyiDckSG1QoCj1w6qy7X5oe8Vhr/XZwsVwWYqXLXoHtGh5L8MYvJ8ivhSu4/oDKHe6MNuj/3gRSj3OA==",
+      "dependencies": [
+        "solid-js"
+      ]
+    },
     "magic-string@0.30.21": {
       "integrity": "sha512-vd2F4YUyEXKGcLHoq+TEyCjxueSeHnFxyyjNp80yg0XV4vUhnDer/lvvlqM/arB5bXQN5K2/3oinyCRyx8T2CQ==",
       "dependencies": [
@@ -1138,6 +1145,7 @@
       "dependencies": [
         "npm:@solidjs/router@~0.15.4",
         "npm:@tailwindcss/vite@^4.1.4",
+        "npm:lucide-solid@0.511",
         "npm:solid-js@^1.9.5",
         "npm:tailwindcss@^4.1.4",
         "npm:typescript@^5.8.3",

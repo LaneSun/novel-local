@@ -7,8 +7,11 @@ import type {
   FontInfo,
   LangKey,
   LocalBookFormat,
+  ManualRetryItem,
   ReadingProgress,
   SkippedFontInfo,
+  SyncLane,
+  SyncLaneFilter,
   SyncRunRecord,
   TxtSplitConfig,
   TxtSplitPreset,
@@ -109,6 +112,20 @@ export interface WenkuVolumeDto {
   toc: WenkuVolumeTocEntry[];
 }
 
+export interface BookVolumeGroupDto {
+  volumeKey: string;
+  title: string;
+  titleZh: string | null;
+  hasCover: boolean;
+  coverUrl: string | null;
+  chapterCount: number;
+  downloadedCount: number;
+  gptCount: number;
+  sakuraCount: number;
+  startTocIndex: number;
+  endTocIndex: number;
+}
+
 export interface BookDetailDto extends BookSummaryDto {
   introduction: string;
   introductionJp: string | null;
@@ -122,6 +139,8 @@ export interface BookDetailDto extends BookSummaryDto {
   progress: ReadingProgress | null;
   /** Present for kind === "web" */
   webToc?: WebTocEntryDto[];
+  /** Shared volume/arc groups derived from Web TOC headings (supports volume covers). */
+  webVolumes?: BookVolumeGroupDto[];
   /** Present for kind === "wenku" */
   wenkuVolumes?: WenkuVolumeDto[];
   /** Present for kind === "local" */
@@ -144,7 +163,10 @@ export interface BookDetailDto extends BookSummaryDto {
 export interface ChapterManifestEntry {
   sectionIndex: number;
   chapterId: string;
+  volumeKey?: string | null;
   volumeTitle: string | null;
+  volumeTitleZh?: string | null;
+  volumeCoverUrl?: string | null;
   titleJp: string | null;
   titleZh: string | null;
   size: number; // >= 256 primary UTF-8 bytes
@@ -156,6 +178,8 @@ export interface ChapterManifestEntry {
 export interface ReaderManifestDto {
   bookKey: string;
   volumeKey: string | null;
+  volumeTitle?: string | null;
+  volumeCoverUrl?: string | null;
   kind: BookKind;
   readerType: "chapter-jsonl" | "epub";
   title: string;
@@ -276,13 +300,55 @@ export type SyncMode = "delta" | "check_retranslations" | "force_full";
 
 export interface SyncTriggerRequest {
   scope: "full" | "folder" | "book";
+  /** Optional lane selector for "full" and "folder" scopes (default "all" dispatches web + wenku in parallel). */
+  lane?: SyncLaneFilter;
   folderId?: string;
   bookKey?: string;
   mode?: SyncMode;
 }
 
+export interface SyncLaneTriggerItem {
+  lane: SyncLane;
+  status: "started" | "queued" | "coalesced";
+  jobId: string;
+}
+
+export interface SyncTriggerResponse {
+  status: "started" | "queued" | "coalesced";
+  jobId: string;
+  jobs?: SyncLaneTriggerItem[];
+}
+
+export interface SyncControlRequest {
+  lane?: SyncLane;
+}
+
+export interface SyncRetryRequest {
+  bookKey?: string;
+  lane?: SyncLane;
+}
+
+export interface SyncRetryDismissRequest {
+  bookKey?: string;
+  lane?: SyncLane;
+}
+
+export interface SyncAutoRetryItemDto {
+  bookKey: string;
+  lane: SyncLane;
+  title: string;
+  mode: SyncMode;
+  attempt: number; // 1..maxAttempts
+  maxAttempts: number; // 3
+  nextRetryAt: string;
+  lastErrorCode: string;
+  lastErrorMessage: string;
+  failedAt: string;
+}
+
 export interface SyncJobSummaryDto {
   jobId: string;
+  lane: SyncLane;
   scope: "full" | "folder" | "book";
   targetId: string | null;
   mode: SyncMode;
@@ -294,7 +360,8 @@ export interface SyncJobSummaryDto {
     | "fetching_folders"
     | "diffing_library"
     | "syncing_web"
-    | "syncing_wenku";
+    | "syncing_wenku"
+    | "retrying";
   startedAt: string;
   finishedAt: string | null;
   booksChecked: number;
@@ -312,6 +379,7 @@ export interface SyncJobSummaryDto {
 
 export interface SyncQueueItemDto {
   jobId: string;
+  lane: SyncLane;
   scope: "full" | "folder" | "book";
   targetId: string | null;
   mode: SyncMode;
@@ -319,9 +387,26 @@ export interface SyncQueueItemDto {
   queuedAt: string;
 }
 
-export interface SyncStateSnapshotDto {
+export interface SyncLaneSnapshotDto {
+  lane: SyncLane;
   activeJob: SyncJobSummaryDto | null;
   queue: SyncQueueItemDto[];
+}
+
+export interface SyncStateSnapshotDto {
+  /** Backward-compatible summary (first active job, preferring web then wenku). */
+  activeJob: SyncJobSummaryDto | null;
+  /** Backward-compatible flattened queue across all lanes. */
+  queue: SyncQueueItemDto[];
+  /** Independent parallel sync lanes for Web and Wenku. */
+  lanes: {
+    web: SyncLaneSnapshotDto;
+    wenku: SyncLaneSnapshotDto;
+  };
+  /** Books currently awaiting automatic exponential-backoff retry (up to 3 attempts). */
+  autoRetryQueue: SyncAutoRetryItemDto[];
+  /** Books that exhausted automatic retries and await user manual retry. */
+  manualRetryQueue: ManualRetryItem[];
   schedule: {
     enabled: boolean;
     intervalHours: number;

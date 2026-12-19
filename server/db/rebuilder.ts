@@ -18,6 +18,7 @@ import type {
   ReadingProgress,
   WebNovelDiskMeta,
   WenkuNovelDiskMeta,
+  WenkuVolumeBibMeta,
   WenkuVolumeSidecarMeta,
 } from "@shared/models.ts";
 import {
@@ -46,6 +47,7 @@ import {
   webMetaPath,
   wenkuBookDir,
   wenkuMetaPath,
+  wenkuVolumeCoverPath,
   wenkuVolumesDir,
 } from "../storage/paths.ts";
 import type { NovelStore } from "../storage/store.ts";
@@ -77,10 +79,26 @@ const KIND_PRIORITY: Record<string, number> = {
   local_chapters: 6,
   web_pack: 7,
   wenku_volume_meta: 8,
-  wenku_volume_epub: 9,
   wenku_volume_jsonl: 9,
+  wenku_volume_epub: 10,
+  wenku_volume_cover: 11,
   progress: 20,
 };
+
+const WENKU_VOLUME_COVER_EXTENSIONS = [
+  "jpg",
+  "jpeg",
+  "png",
+  "webp",
+  "gif",
+  "avif",
+  "svg",
+] as const;
+
+function wenkuVolumeCoverBaseName(fileName: string): string | null {
+  const match = /^(.+)\.cover\.[A-Za-z0-9]+$/.exec(fileName);
+  return match && match[1].length > 0 ? match[1] : null;
+}
 
 function kindPriority(kind: string): number {
   return KIND_PRIORITY[kind] ?? 50;
@@ -721,9 +739,14 @@ export class LibraryRebuilder {
       }
       const volumesDir = join(bookDir, "volumes");
       for (const volEntry of await readDirSafe(volumesDir)) {
+        // Ignore per-volume asset directories (volumes/<volKey>.assets/) and
+        // anything nested under them so assets are never treated as volumes.
+        if (volEntry.name.endsWith(".assets")) continue;
         if (!volEntry.isFile) continue;
         const abs = join(volumesDir, volEntry.name);
-        if (volEntry.name.endsWith(".meta.json")) {
+        if (wenkuVolumeCoverBaseName(volEntry.name)) {
+          await addFile(abs, "wenku_volume_cover", bookKey);
+        } else if (volEntry.name.endsWith(".meta.json")) {
           await addFile(abs, "wenku_volume_meta", bookKey);
         } else if (volEntry.name.endsWith(".epub")) {
           await addFile(abs, "wenku_volume_epub", bookKey);
@@ -896,6 +919,10 @@ export class LibraryRebuilder {
       case "wenku_volume_epub":
       case "wenku_volume_jsonl": {
         await this.ingestWenkuVolumeFile(file, revision);
+        return;
+      }
+      case "wenku_volume_cover": {
+        await this.ingestWenkuVolumeCoverFile(file, revision);
         return;
       }
       case "local_meta": {
@@ -1144,6 +1171,26 @@ export class LibraryRebuilder {
     }
   }
 
+  private async ingestWenkuVolumeCoverFile(
+    file: ScannedFile,
+    revision: string | null,
+  ): Promise<void> {
+    const bookKey = file.bookKey;
+    if (!bookKey) return;
+    const parsed = parseBookKey(bookKey);
+    if (!parsed || parsed.kind !== "wenku") return;
+    const volumeKey = wenkuVolumeCoverBaseName(basename(file.absPath));
+    if (!volumeKey) return;
+    const rev = this.currentRevisions.get(bookKey) ?? revision ??
+      this.fallbackRevision(bookKey);
+    this.libraryDb.updateWenkuVolumeCover(
+      bookKey,
+      volumeKey,
+      toRelPath(this.store.dataRoot, file.absPath),
+      rev,
+    );
+  }
+
   private async ingestWenkuVolume(opts: {
     bookKey: string;
     wenkuId: string;
@@ -1170,8 +1217,8 @@ export class LibraryRebuilder {
       if (sidecar && typeof sidecar.file === "string" && isSafeRelPath(sidecar.file)) {
         candidates.push(join(volDirAbs, sidecar.file));
       }
-      candidates.push(join(volDirAbs, `${opts.volumeKeyHint}.epub`));
       candidates.push(join(volDirAbs, `${opts.volumeKeyHint}.jsonl`));
+      candidates.push(join(volDirAbs, `${opts.volumeKeyHint}.epub`));
       for (const candidate of candidates) {
         if (await statDisk(candidate)) {
           volumeAbsPath = candidate;
@@ -1192,27 +1239,27 @@ export class LibraryRebuilder {
           opts.volumeKeyHint,
           volumeAbsPath,
         );
-        try {
-          await atomicWriteJson(dataRoot, opts.sidecarPath, sidecar);
-          const st = await statDisk(opts.sidecarPath);
-          if (st) {
-            this.libraryDb.upsertTrackedFile({
-              relPath: toRelPath(dataRoot, opts.sidecarPath),
-              kind: "wenku_volume_meta",
-              bookKey: opts.bookKey,
-              size: st.size,
-              mtimeMs: st.mtimeMs,
-            });
-          }
-        } catch {
-          // Best-effort sidecar persistence.
-        }
       } else {
         sidecar = await this.deriveWenkuJsonlSidecar(
           volumeStat.size,
           volumeAbsPath,
           opts.volumeKeyHint,
         );
+      }
+      try {
+        await atomicWriteJson(dataRoot, opts.sidecarPath, sidecar);
+        const st = await statDisk(opts.sidecarPath);
+        if (st) {
+          this.libraryDb.upsertTrackedFile({
+            relPath: toRelPath(dataRoot, opts.sidecarPath),
+            kind: "wenku_volume_meta",
+            bookKey: opts.bookKey,
+            size: st.size,
+            mtimeMs: st.mtimeMs,
+          });
+        }
+      } catch {
+        // Best-effort sidecar persistence.
       }
     }
 
@@ -1237,11 +1284,25 @@ export class LibraryRebuilder {
     } catch {
       meta = null;
     }
+    const { bib } = this.findWenkuVolumeBib(
+      meta,
+      volumeKey,
+      normalizedSidecar.volumeId,
+    );
+    const coverRelPath = await this.resolveWenkuVolumeCoverRelPath(
+      dataRoot,
+      opts.wenkuId,
+      volumeKey,
+      normalizedSidecar.coverFile ?? null,
+      bib?.coverFile ?? null,
+    );
     const presentation = this.resolveWenkuVolumePresentation(
       meta,
       volumeKey,
       normalizedSidecar.volumeId,
       opts.volumeKeyHint,
+      normalizedSidecar,
+      coverRelPath,
     );
     const relPath = toRelPath(dataRoot, volumeAbsPath);
     const rev = opts.revision ?? this.currentRevisions.get(opts.bookKey) ??
@@ -1269,17 +1330,11 @@ export class LibraryRebuilder {
     }
   }
 
-  private resolveWenkuVolumePresentation(
+  private findWenkuVolumeBib(
     meta: WenkuNovelDiskMeta | null,
     volumeKey: string,
     volumeId: string,
-    fallbackTitle: string,
-  ): {
-    title: string;
-    titleZh: string | null;
-    coverRelPath: string | null;
-    sortOrder: number;
-  } {
+  ): { bib: WenkuVolumeBibMeta | undefined; index: number } {
     const remoteVolumes = meta?.remoteVolumes ?? [];
     let index = remoteVolumes.findIndex((rv) =>
       rv.volumeKey === volumeKey || rv.volumeId === volumeId
@@ -1295,12 +1350,70 @@ export class LibraryRebuilder {
       );
     }
     if (!bib && bibVolumes.length === 1) bib = bibVolumes[0];
-    const title = (bib?.title && bib.title.trim().length > 0)
-      ? bib.title
-      : (fallbackTitle || volumeKey);
-    const titleZh = bib?.titleZh ?? null;
-    const coverRelPath =
-      isSafeRelPath(bib?.coverFile ?? null) ? bib!.coverFile as string : null;
+    return { bib, index };
+  }
+
+  private async resolveBookRelativeFileRelPath(
+    dataRoot: string,
+    bookDir: string,
+    candidate: string | null | undefined,
+  ): Promise<string | null> {
+    if (!isSafeRelPath(candidate)) return null;
+    const insideBook = join(bookDir, candidate);
+    if (await statDisk(insideBook)) {
+      return toRelPath(dataRoot, insideBook);
+    }
+    const fromDataRoot = join(dataRoot, candidate);
+    if (await statDisk(fromDataRoot)) {
+      return toRelPath(dataRoot, fromDataRoot);
+    }
+    return null;
+  }
+
+  private async resolveWenkuVolumeCoverRelPath(
+    dataRoot: string,
+    wenkuId: string,
+    volumeKey: string,
+    sidecarCoverFile: string | null | undefined,
+    bibCoverFile: string | null | undefined,
+  ): Promise<string | null> {
+    const bookDir = wenkuBookDir(dataRoot, wenkuId);
+    for (const candidate of [sidecarCoverFile, bibCoverFile]) {
+      const resolved = await this.resolveBookRelativeFileRelPath(
+        dataRoot,
+        bookDir,
+        candidate,
+      );
+      if (resolved) return resolved;
+    }
+    for (const ext of WENKU_VOLUME_COVER_EXTENSIONS) {
+      const absPath = wenkuVolumeCoverPath(dataRoot, wenkuId, volumeKey, ext);
+      if (await statDisk(absPath)) {
+        return toRelPath(dataRoot, absPath);
+      }
+    }
+    return null;
+  }
+
+  private resolveWenkuVolumePresentation(
+    meta: WenkuNovelDiskMeta | null,
+    volumeKey: string,
+    volumeId: string,
+    fallbackTitle: string,
+    sidecar: WenkuVolumeSidecarMeta | null = null,
+    resolvedCoverRelPath?: string | null,
+  ): {
+    title: string;
+    titleZh: string | null;
+    coverRelPath: string | null;
+    sortOrder: number;
+  } {
+    const { bib, index } = this.findWenkuVolumeBib(meta, volumeKey, volumeId);
+    const title = bib?.title || sidecar?.title || fallbackTitle || volumeKey;
+    const titleZh = bib?.titleZh || sidecar?.titleZh || null;
+    const coverRelPath = resolvedCoverRelPath !== undefined
+      ? resolvedCoverRelPath
+      : (isSafeRelPath(bib?.coverFile ?? null) ? bib!.coverFile as string : null);
     return {
       title,
       titleZh,
@@ -1424,12 +1537,17 @@ export class LibraryRebuilder {
     } catch {
       // Keep epoch fallback.
     }
+    const first = records[0] ?? null;
     return {
       schemaVersion: 1,
       volumeId: volumeKeyHint,
       volumeKey: volumeKeyHint,
       file: basename(volumeAbsPath),
       format: "jsonl",
+      title: first?.volumeTitle ?? null,
+      titleZh: first?.volumeTitleZh ?? null,
+      coverFile: first?.volumeCover ?? null,
+      chapterCount: records.length,
       planAVersion: 1,
       mergeRev: 1,
       sourceCounts: { total, gpt, sakura },
@@ -1437,7 +1555,10 @@ export class LibraryRebuilder {
       fileSize: bytes.byteLength,
       sha256: await sha256Hex(bytes),
       builtAt,
-      toc: [],
+      toc: records.map((record) => ({
+        href: "ch:" + record.chapterId,
+        title: record.titleZh || record.titleJp || record.chapterId,
+      })),
     };
   }
 
@@ -1507,7 +1628,7 @@ export class LibraryRebuilder {
         if (!fileName.endsWith(".meta.json")) return;
         const base = fileName.slice(0, -".meta.json".length);
         const sidecarAbs = join(volDirAbs, fileName);
-        for (const ext of ["epub", "jsonl"]) {
+        for (const ext of ["jsonl", "epub"]) {
           const candidate = join(volDirAbs, `${base}.${ext}`);
           if (await statDisk(candidate)) {
             const rev = revisions.get(entry.bookKey) ??
@@ -1522,6 +1643,18 @@ export class LibraryRebuilder {
             });
             break;
           }
+        }
+        return;
+      }
+      case "wenku_volume_cover": {
+        if (entry.bookKey) {
+          const rev = revisions.get(entry.bookKey) ??
+            this.fallbackRevision(entry.bookKey);
+          this.libraryDb.clearWenkuVolumeCoverByRelPath(
+            entry.bookKey,
+            entry.relPath,
+            rev,
+          );
         }
         return;
       }
@@ -1729,7 +1862,8 @@ export class LibraryRebuilder {
               volumeKey: detail.volumeKey,
               sectionIndex: typeof rec.seq === "number" ? rec.seq : i,
               chapterId: rec.chapterId ?? null,
-              title: rec.titleZh || rec.titleJp || "",
+              title: rec.titleZh || rec.titleJp || rec.chapterId || "",
+              hasPairs: true,
               jpParagraphs: Array.isArray(rec.paragraphs) ? rec.paragraphs : [],
               gptParagraphs: Array.isArray(rec.gptParagraphs)
                 ? rec.gptParagraphs

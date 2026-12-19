@@ -1,6 +1,6 @@
 // Deno HTTP API router + static SPA server for novel-local.
 
-import { extname, join, resolve } from "@std/path";
+import { extname, join, relative, resolve } from "@std/path";
 import type {
   ApiErrorEnvelope,
   BookDetailDto,
@@ -16,8 +16,11 @@ import type {
   ReaderManifestDto,
   SettingsResponse,
   SettingsUpdateRequest,
+  SyncRetryDismissRequest,
+  SyncRetryRequest,
   SyncStateSnapshotDto,
   SyncTriggerRequest,
+  SyncTriggerResponse,
   SystemInfoDto,
   WenkuVolumeDto,
 } from "@shared/api.ts";
@@ -28,6 +31,7 @@ import type {
   LangKey,
   LocalBookFormat,
   ReadingProgress,
+  SyncLane,
   TxtSplitPreset,
 } from "@shared/models.ts";
 import { parseBookKey } from "@shared/models.ts";
@@ -35,6 +39,7 @@ import type { ChapterJsonlRecord } from "@shared/jsonl.ts";
 import type {
   AppSettingsDiskState,
   ReaderPreferences,
+  SyncSettings,
 } from "@shared/prefs.ts";
 import type { ServerSseEvent } from "@shared/sse.ts";
 import type { ServerConfig } from "../config.ts";
@@ -46,9 +51,6 @@ import type { NoveliaClient } from "../novelia/client.ts";
 import { ImportServiceError } from "../import/importer.ts";
 import type { LocalImportService } from "../import/importer.ts";
 import { validateAndParseEpub } from "../import/epub_parser.ts";
-import { SyncEngineError } from "../sync/engine.ts";
-import type { SyncEngine } from "../sync/engine.ts";
-import type { SyncScheduler } from "../sync/scheduler.ts";
 import type { SseEventHub } from "../sync/event_hub.ts";
 import type { NovelStore } from "../storage/store.ts";
 import {
@@ -57,6 +59,7 @@ import {
   type JsonlLineIndex,
 } from "../storage/jsonl.ts";
 import {
+  bookDirForKey,
   cacheThumbsDir,
   foldersPath,
   localBookDir,
@@ -72,6 +75,38 @@ const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8");
 const MAX_FONT_BYTES = 50 * 1024 * 1024;
 
+const ALLOWED_ASSET_EXTENSIONS = new Set([
+  ".jpg",
+  ".jpeg",
+  ".png",
+  ".webp",
+  ".gif",
+  ".avif",
+  ".svg",
+]);
+const WENKU_VOLUME_ASSET_PATH_RE =
+  /^volumes\/[a-zA-Z0-9._-]+\.assets\/[a-zA-Z0-9._-]+$/;
+const WEB_ASSET_PATH_RE = /^assets\/(?:[a-zA-Z0-9._-]+\/)*[a-zA-Z0-9._-]+$/;
+
+export interface SyncEngineLike {
+  trigger(
+    req: SyncTriggerRequest,
+    trigger?: "manual" | "scheduled",
+  ): SyncTriggerResponse;
+  pause(lane?: SyncLane): boolean;
+  resume(lane?: SyncLane): boolean;
+  cancel(lane?: SyncLane): boolean;
+  retryManual(req?: SyncRetryRequest): SyncTriggerResponse;
+  dismissManualRetry(
+    req?: SyncRetryDismissRequest,
+  ): Promise<{ removed: number }>;
+  getSnapshot(): SyncStateSnapshotDto;
+}
+
+export interface SyncSchedulerLike {
+  reconfigure(sync: SyncSettings): Promise<void> | void;
+}
+
 export interface AppRouterDeps {
   config: ServerConfig;
   store: NovelStore;
@@ -81,8 +116,8 @@ export interface AppRouterDeps {
   auth: Pick<NoveliaAuthManager, "getStatus" | "testAndReload">;
   client?: Pick<NoveliaClient, "updateRateLimits">;
   importer: LocalImportService;
-  syncEngine: SyncEngine;
-  scheduler: SyncScheduler;
+  syncEngine: SyncEngineLike;
+  scheduler: SyncSchedulerLike;
   events: SseEventHub;
 }
 
@@ -176,6 +211,177 @@ async function readJsonObject<T extends object>(req: Request): Promise<T> {
     throw new RouterHttpError("INVALID_JSON", 400, "请求体必须是 JSON 对象");
   }
   return parsed as T;
+}
+
+async function readOptionalJsonObject<T extends object>(
+  req: Request,
+): Promise<T> {
+  let text: string;
+  try {
+    text = await req.text();
+  } catch {
+    throw new RouterHttpError("INVALID_JSON", 400, "无法读取请求体");
+  }
+  if (text.trim().length === 0) {
+    return {} as T;
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    throw new RouterHttpError("INVALID_JSON", 400, "请求体不是有效的 JSON");
+  }
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new RouterHttpError("INVALID_JSON", 400, "请求体必须是 JSON 对象");
+  }
+  return parsed as T;
+}
+
+function parseOptionalSyncLane(value: unknown): SyncLane | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== "string") {
+    throw new RouterHttpError("INVALID_LANE", 400, "无效的同步通道");
+  }
+  const lane = value.trim();
+  if (lane.length === 0) return undefined;
+  if (lane === "web" || lane === "wenku") return lane;
+  throw new RouterHttpError("INVALID_LANE", 400, `无效的同步通道：${lane}`);
+}
+
+async function readOptionalSyncLane(
+  ctx: RouteContext,
+): Promise<SyncLane | undefined> {
+  const queryLane = ctx.url.searchParams.get("lane");
+  if (queryLane !== null) {
+    const parsed = parseOptionalSyncLane(queryLane);
+    if (parsed !== undefined) return parsed;
+  }
+  const body = await readOptionalSyncObject(ctx.req);
+  return parseOptionalSyncLane(body.lane);
+}
+
+async function readOptionalSyncObject(req: Request): Promise<{
+  lane?: unknown;
+  bookKey?: unknown;
+}> {
+  return await readOptionalJsonObject<{ lane?: unknown; bookKey?: unknown }>(
+    req,
+  );
+}
+
+async function readOptionalSyncRetryRequest(
+  ctx: RouteContext,
+): Promise<SyncRetryRequest> {
+  const body = await readOptionalSyncObject(ctx.req);
+  const queryBookKey = ctx.url.searchParams.get("bookKey");
+  const queryLane = ctx.url.searchParams.get("lane");
+
+  let bookKey: string | undefined;
+  if (body.bookKey !== undefined && body.bookKey !== null) {
+    if (typeof body.bookKey !== "string") {
+      throw new RouterHttpError("INVALID_BOOK_KEY", 400, "无效的 bookKey");
+    }
+    if (body.bookKey.trim().length > 0) bookKey = body.bookKey;
+  }
+  if (
+    bookKey === undefined && queryBookKey !== null &&
+    queryBookKey.trim().length > 0
+  ) {
+    bookKey = queryBookKey;
+  }
+
+  let lane = parseOptionalSyncLane(body.lane);
+  if (lane === undefined && queryLane !== null) {
+    lane = parseOptionalSyncLane(queryLane);
+  }
+
+  const result: SyncRetryRequest = {};
+  if (bookKey !== undefined) result.bookKey = bookKey;
+  if (lane !== undefined) result.lane = lane;
+  return result;
+}
+
+function parseBookAssetRelPath(rawAssetPath: string | undefined): string {
+  if (rawAssetPath === undefined || rawAssetPath.length === 0) {
+    throw new RouterHttpError("INVALID_ASSET_PATH", 400, "缺少资源路径");
+  }
+  if (
+    rawAssetPath.startsWith("/") ||
+    rawAssetPath.includes("\\") ||
+    rawAssetPath.includes("\0") ||
+    rawAssetPath.includes("..")
+  ) {
+    throw new RouterHttpError("INVALID_ASSET_PATH", 400, "无效的资源路径");
+  }
+  const rawSegments = rawAssetPath.split("/");
+  if (rawSegments.some((segment) => segment.length === 0)) {
+    throw new RouterHttpError("INVALID_ASSET_PATH", 400, "无效的资源路径");
+  }
+  const decodedSegments: string[] = [];
+  for (const rawSegment of rawSegments) {
+    let decoded: string;
+    try {
+      decoded = decodeURIComponent(rawSegment);
+    } catch {
+      throw new RouterHttpError("INVALID_ASSET_PATH", 400, "无效的资源路径");
+    }
+    if (
+      decoded.length === 0 ||
+      decoded === "." ||
+      decoded.includes("..") ||
+      decoded.includes("/") ||
+      decoded.includes("\\") ||
+      decoded.includes("\0")
+    ) {
+      throw new RouterHttpError("INVALID_ASSET_PATH", 400, "无效的资源路径");
+    }
+    decodedSegments.push(decoded);
+  }
+  const decodedPath = decodedSegments.join("/");
+  let relPath: string;
+  if (decodedPath.startsWith("volumes/")) {
+    if (!WENKU_VOLUME_ASSET_PATH_RE.test(decodedPath)) {
+      throw new RouterHttpError("INVALID_ASSET_PATH", 400, "无效的资源路径");
+    }
+    relPath = decodedPath;
+  } else if (decodedPath.startsWith("assets/")) {
+    if (!WEB_ASSET_PATH_RE.test(decodedPath)) {
+      throw new RouterHttpError("INVALID_ASSET_PATH", 400, "无效的资源路径");
+    }
+    relPath = decodedPath;
+  } else {
+    if (!decodedSegments.every((segment) => /^[a-zA-Z0-9._-]+$/.test(segment))) {
+      throw new RouterHttpError("INVALID_ASSET_PATH", 400, "无效的资源路径");
+    }
+    relPath = `assets/${decodedPath}`;
+    if (!WEB_ASSET_PATH_RE.test(relPath)) {
+      throw new RouterHttpError("INVALID_ASSET_PATH", 400, "无效的资源路径");
+    }
+  }
+  const ext = extname(relPath).toLowerCase();
+  if (!ALLOWED_ASSET_EXTENSIONS.has(ext)) {
+    throw new RouterHttpError("UNSUPPORTED_ASSET_TYPE", 400, "不支持的资源类型");
+  }
+  return relPath;
+}
+
+function syncEngineErrorLike(
+  err: unknown,
+): { code: string; message: string; status: number } | null {
+  if (!(err instanceof Error)) return null;
+  const candidate = err as Error & { code?: unknown; status?: unknown };
+  if (
+    typeof candidate.code === "string" &&
+    typeof candidate.status === "number" &&
+    Number.isFinite(candidate.status)
+  ) {
+    return {
+      code: candidate.code,
+      message: candidate.message || candidate.code,
+      status: candidate.status,
+    };
+  }
+  return null;
 }
 
 async function parseFormData(req: Request): Promise<FormData> {
@@ -605,6 +811,10 @@ export function createAppHandler(
       detail.attentions = meta?.attentions ?? [];
       detail.glossary = meta?.glossary ?? {};
       detail.webToc = deps.libraryDb.getWebToc(bookKey);
+      detail.webVolumes = deps.libraryDb.getWebVolumes(
+        bookKey,
+        meta?.volumes ?? null,
+      );
     } else if (summary.kind === "wenku") {
       const meta = parsed?.kind === "wenku"
         ? await deps.store.readWenkuMeta(parsed.wenkuId)
@@ -760,6 +970,24 @@ export function createAppHandler(
           // Fall through to the book-level cover.
         }
       }
+    } else if (volumeKey && parsed?.kind === "web") {
+      try {
+        const meta = await deps.store.readWebMeta(
+          parsed.providerId,
+          parsed.novelId,
+        );
+        const matched = meta?.volumes?.find((entry) =>
+          entry.volumeKey === volumeKey
+        );
+        if (
+          typeof matched?.coverFile === "string" &&
+          matched.coverFile.length > 0
+        ) {
+          relPath = matched.coverFile;
+        }
+      } catch {
+        // Fall through to the book-level cover.
+      }
     }
 
     if (!relPath) {
@@ -774,10 +1002,16 @@ export function createAppHandler(
 
   const handleGetCover = async (ctx: RouteContext): Promise<Response> => {
     const bookKey = decodePathParam(ctx.params, "bookKey");
-    const volumeKeyRaw = ctx.url.searchParams.get("volumeKey");
-    const volumeKey = volumeKeyRaw && volumeKeyRaw.length > 0
-      ? volumeKeyRaw
-      : null;
+    let volumeKey: string | null;
+    if (ctx.params.volumeKey !== undefined) {
+      const decoded = decodePathParam(ctx.params, "volumeKey");
+      volumeKey = decoded.length > 0 ? decoded : null;
+    } else {
+      const volumeKeyRaw = ctx.url.searchParams.get("volumeKey");
+      volumeKey = volumeKeyRaw && volumeKeyRaw.length > 0
+        ? volumeKeyRaw
+        : null;
+    }
     const relPath = await resolveBookCoverRelPath(bookKey, volumeKey);
     const resolved = await deps.store.resolveCoverFile(bookKey, relPath);
     if (!resolved) {
@@ -792,6 +1026,12 @@ export function createAppHandler(
     baseHeaders.set("ETag", etag);
     baseHeaders.set("Content-Type", resolved.mimeType);
     baseHeaders.set("Cache-Control", "public, max-age=86400");
+    if (resolved.mimeType === "image/svg+xml") {
+      baseHeaders.set(
+        "Content-Security-Policy",
+        "default-src 'none'; style-src 'unsafe-inline'",
+      );
+    }
     applyApiSecurityHeaders(baseHeaders);
 
     if (matchesEtag(ctx.req.headers.get("if-none-match"), resolved.etag)) {
@@ -804,6 +1044,104 @@ export function createAppHandler(
       return new Response(null, { status: 200, headers });
     }
     const bytes = await Deno.readFile(resolved.absPath);
+    return new Response(asBodyInit(bytes), { status: 200, headers });
+  };
+
+  const handleGetBookAsset = async (ctx: RouteContext): Promise<Response> => {
+    const bookKey = decodePathParam(ctx.params, "bookKey");
+    if (!parseBookKey(bookKey)) {
+      throw new RouterHttpError(
+        "BOOK_NOT_FOUND",
+        404,
+        `书籍不存在：${bookKey}`,
+      );
+    }
+    const relPath = parseBookAssetRelPath(ctx.params.assetPath);
+    const bookDir = resolve(bookDirForKey(dataRoot, bookKey));
+    const absPath = resolve(bookDir, relPath);
+    const relCheck = relative(bookDir, absPath).replaceAll("\\", "/");
+    if (
+      !relCheck ||
+      relCheck === ".." ||
+      relCheck.startsWith("../") ||
+      relCheck.startsWith("/") ||
+      relCheck !== relPath
+    ) {
+      throw new RouterHttpError("INVALID_ASSET_PATH", 400, "无效的资源路径");
+    }
+
+    let stat: Deno.FileInfo;
+    try {
+      stat = await Deno.stat(absPath);
+    } catch (err) {
+      if (
+        err instanceof Deno.errors.NotFound ||
+        err instanceof Deno.errors.NotADirectory
+      ) {
+        throw new RouterHttpError(
+          "ASSET_NOT_FOUND",
+          404,
+          `资源不存在：${relPath}`,
+        );
+      }
+      throw err;
+    }
+    if (!stat.isFile) {
+      throw new RouterHttpError(
+        "ASSET_NOT_FOUND",
+        404,
+        `资源不存在：${relPath}`,
+      );
+    }
+
+    try {
+      const realBookDir = await Deno.realPath(bookDir);
+      const realAbsPath = await Deno.realPath(absPath);
+      const realRel = relative(realBookDir, realAbsPath).replaceAll("\\", "/");
+      if (
+        !realRel ||
+        realRel === ".." ||
+        realRel.startsWith("../") ||
+        realRel.startsWith("/")
+      ) {
+        throw new RouterHttpError("INVALID_ASSET_PATH", 400, "无效的资源路径");
+      }
+    } catch (err) {
+      if (err instanceof RouterHttpError) throw err;
+      if (
+        !(err instanceof Deno.errors.NotFound) &&
+        !(err instanceof Deno.errors.NotADirectory)
+      ) {
+        throw err;
+      }
+    }
+
+    const size = stat.size;
+    const mtimeMs = Math.trunc(stat.mtime?.getTime() ?? 0);
+    const etag = `${size}-${mtimeMs}`;
+    const headers = new Headers();
+    const contentType = deps.store.mimeTypeForExt(extname(relPath));
+    headers.set("Content-Type", contentType);
+    headers.set("ETag", `"${etag}"`);
+    headers.set("Cache-Control", "public, max-age=31536000, immutable");
+    headers.set("X-Content-Type-Options", "nosniff");
+    if (contentType === "image/svg+xml") {
+      headers.set(
+        "Content-Security-Policy",
+        "default-src 'none'; style-src 'unsafe-inline'",
+      );
+    }
+    applyApiSecurityHeaders(headers);
+
+    if (matchesEtag(ctx.req.headers.get("if-none-match"), etag)) {
+      return new Response(null, { status: 304, headers });
+    }
+
+    headers.set("Content-Length", String(size));
+    if (ctx.method === "HEAD") {
+      return new Response(null, { status: 200, headers });
+    }
+    const bytes = await Deno.readFile(absPath);
     return new Response(asBodyInit(bytes), { status: 200, headers });
   };
 
@@ -845,6 +1183,13 @@ export function createAppHandler(
     };
 
     if (summary.kind === "web") {
+      const meta = parsed?.kind === "web"
+        ? await deps.store.readWebMeta(parsed.providerId, parsed.novelId)
+        : null;
+      const webVolumes = deps.libraryDb.getWebVolumes(
+        bookKey,
+        meta?.volumes ?? null,
+      );
       const toc = deps.libraryDb.getWebToc(bookKey);
       const blobs = deps.libraryDb.getWebChapterBlobs(bookKey);
       const sections: ChapterManifestEntry[] = [];
@@ -858,10 +1203,24 @@ export function createAppHandler(
         }
         if (!item.downloaded || !item.chapterId) continue;
         const blob = blobs.get(item.chapterId);
+        const group = webVolumes.find((volume) =>
+          item.tocIndex >= volume.startTocIndex &&
+          item.tocIndex <= volume.endTocIndex
+        );
+        const groupTitle = group
+          ? (group.titleZh && group.titleZh.trim().length > 0
+            ? group.titleZh
+            : (group.title && group.title.trim().length > 0
+              ? group.title
+              : group.volumeKey))
+          : currentVolumeTitle;
         sections.push({
           sectionIndex: sections.length,
           chapterId: item.chapterId,
-          volumeTitle: currentVolumeTitle,
+          volumeKey: group?.volumeKey ?? null,
+          volumeTitle: groupTitle,
+          volumeTitleZh: group?.titleZh ?? null,
+          volumeCoverUrl: group?.coverUrl ?? null,
           titleJp: item.titleJp && item.titleJp.length > 0
             ? item.titleJp
             : null,
@@ -923,7 +1282,15 @@ export function createAppHandler(
           : null,
       };
 
+      const volumeCoverUrl = selected.hasCover
+        ? `/api/books/${encodeURIComponent(bookKey)}/cover?volumeKey=${
+          encodeURIComponent(selected.volumeKey)
+        }`
+        : null;
       manifest.volumeKey = selected.volumeKey;
+      manifest.volumeTitle = selected.titleZh || selected.title ||
+        selected.volumeKey;
+      manifest.volumeCoverUrl = volumeCoverUrl;
       manifest.mergeRev = selected.mergeRev;
       manifest.adjacentVolumes = adjacent;
 
@@ -942,7 +1309,10 @@ export function createAppHandler(
         ).map((section) => ({
           sectionIndex: section.sectionIndex,
           chapterId: section.chapterId,
-          volumeTitle: section.volumeTitle,
+          volumeKey: selected!.volumeKey,
+          volumeTitle: selected!.title,
+          volumeTitleZh: selected!.titleZh,
+          volumeCoverUrl,
           titleJp: section.titleJp,
           titleZh: section.titleZh,
           size: Math.max(256, section.primaryUtf8Bytes),
@@ -1679,16 +2049,33 @@ export function createAppHandler(
     return jsonResponse(result, 202);
   };
 
-  const handleSyncPause = (): Response => {
-    return jsonResponse({ ok: deps.syncEngine.pause() });
+  const handleSyncPause = async (ctx: RouteContext): Promise<Response> => {
+    const lane = await readOptionalSyncLane(ctx);
+    return jsonResponse({ ok: deps.syncEngine.pause(lane) });
   };
 
-  const handleSyncResume = (): Response => {
-    return jsonResponse({ ok: deps.syncEngine.resume() });
+  const handleSyncResume = async (ctx: RouteContext): Promise<Response> => {
+    const lane = await readOptionalSyncLane(ctx);
+    return jsonResponse({ ok: deps.syncEngine.resume(lane) });
   };
 
-  const handleSyncCancel = (): Response => {
-    return jsonResponse({ ok: deps.syncEngine.cancel() });
+  const handleSyncCancel = async (ctx: RouteContext): Promise<Response> => {
+    const lane = await readOptionalSyncLane(ctx);
+    return jsonResponse({ ok: deps.syncEngine.cancel(lane) });
+  };
+
+  const handleSyncRetry = async (ctx: RouteContext): Promise<Response> => {
+    const body = await readOptionalSyncRetryRequest(ctx);
+    const result = deps.syncEngine.retryManual(body);
+    return jsonResponse(result, 202);
+  };
+
+  const handleSyncRetryDismiss = async (
+    ctx: RouteContext,
+  ): Promise<Response> => {
+    const body = await readOptionalSyncRetryRequest(ctx);
+    const result = await deps.syncEngine.dismissManualRetry(body);
+    return jsonResponse(result);
   };
 
   // -------------------------------------------------------------------------
@@ -2033,6 +2420,18 @@ export function createAppHandler(
     route("DELETE", "/api/books/:bookKey", handleDeleteBook),
     route("GET", "/api/books/:bookKey/cover", handleGetCover),
     route("HEAD", "/api/books/:bookKey/cover", handleGetCover),
+    route(
+      "GET",
+      "/api/books/:bookKey/volumes/:volumeKey/cover",
+      handleGetCover,
+    ),
+    route(
+      "HEAD",
+      "/api/books/:bookKey/volumes/:volumeKey/cover",
+      handleGetCover,
+    ),
+    route("GET", "/api/books/:bookKey/assets/:assetPath*", handleGetBookAsset),
+    route("HEAD", "/api/books/:bookKey/assets/:assetPath*", handleGetBookAsset),
     route("GET", "/api/books/:bookKey/manifest", handleGetManifest),
     route("GET", "/api/books/:bookKey/chapter", handleGetChapter),
     route("GET", "/api/books/:bookKey/epub", handleGetEpub),
@@ -2054,6 +2453,9 @@ export function createAppHandler(
     route("POST", "/api/sync/pause", handleSyncPause),
     route("POST", "/api/sync/resume", handleSyncResume),
     route("POST", "/api/sync/cancel", handleSyncCancel),
+    route("POST", "/api/sync/retry", handleSyncRetry),
+    route("POST", "/api/sync/retry/dismiss", handleSyncRetryDismiss),
+    route("DELETE", "/api/sync/retry", handleSyncRetryDismiss),
     route("GET", "/api/events", handleEvents),
     route("GET", "/api/prefs", handleGetPrefs),
     route("PUT", "/api/prefs", handlePutPrefs),
@@ -2108,8 +2510,9 @@ export function createAppHandler(
           err.details,
         );
       }
-      if (err instanceof SyncEngineError) {
-        return errorResponse(err.code, err.message, err.status);
+      const syncErr = syncEngineErrorLike(err);
+      if (syncErr) {
+        return errorResponse(syncErr.code, syncErr.message, syncErr.status);
       }
       return errorResponse("INTERNAL_ERROR", "服务器内部错误", 500);
     }

@@ -30,6 +30,10 @@ export function webChaptersDir(dataRoot: string, providerId: string, novelId: st
   return join(webBookDir(dataRoot, providerId, novelId), "chapters");
 }
 
+export function webAssetsDir(dataRoot: string, providerId: string, novelId: string): string {
+  return join(webBookDir(dataRoot, providerId, novelId), "assets");
+}
+
 export function webPackPath(
   dataRoot: string,
   providerId: string,
@@ -68,6 +72,30 @@ export function wenkuVolumeMetaPath(
   return join(
     wenkuVolumesDir(dataRoot, wenkuId),
     `${safePathSegment(volumeKey)}.meta.json`,
+  );
+}
+
+export function wenkuVolumeAssetsDir(
+  dataRoot: string,
+  wenkuId: string,
+  volumeKey: string,
+): string {
+  return join(
+    wenkuVolumesDir(dataRoot, wenkuId),
+    `${safePathSegment(volumeKey)}.assets`,
+  );
+}
+
+export function wenkuVolumeCoverPath(
+  dataRoot: string,
+  wenkuId: string,
+  volumeKey: string,
+  ext: string,
+): string {
+  const cleanExt = ext.replace(/^\.+/, "").toLowerCase() || "jpg";
+  return join(
+    wenkuVolumesDir(dataRoot, wenkuId),
+    `${safePathSegment(volumeKey)}.cover.${safePathSegment(cleanExt)}`,
   );
 }
 

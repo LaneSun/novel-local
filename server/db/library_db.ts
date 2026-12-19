@@ -6,6 +6,7 @@ import { DatabaseSync } from "node:sqlite";
 import { join } from "@std/path";
 import type {
   BookKind,
+  BookVolumeMeta,
   FolderDefinition,
   LocalBookDiskMeta,
   ReadingProgress,
@@ -15,6 +16,7 @@ import type {
 } from "@shared/models.ts";
 import type {
   BookSummaryDto,
+  BookVolumeGroupDto,
   LibraryListResponse,
   WebTocEntryDto,
   WenkuVolumeDto,
@@ -823,7 +825,10 @@ export class LibraryDb {
              format = excluded.format,
              status = 'ready',
              rel_path = excluded.rel_path,
-             cover_rel_path = excluded.cover_rel_path,
+             cover_rel_path = COALESCE(
+               excluded.cover_rel_path,
+               wenku_volumes.cover_rel_path
+             ),
              sort_order = excluded.sort_order,
              total_count = excluded.total_count,
              gpt_count = excluded.gpt_count,
@@ -882,6 +887,52 @@ export class LibraryDb {
         .prepare("DELETE FROM jsonl_sections WHERE book_key = ? AND volume_key = ?")
         .run(bookKey, volumeKey);
       this.recomputeWenkuCounts(bookKey);
+      if (bumpRevision !== undefined) {
+        this.updateContentRevision(bookKey, bumpRevision);
+      }
+    });
+  }
+
+  updateWenkuVolumeCover(
+    bookKey: string,
+    volumeKey: string,
+    coverRelPath: string,
+    bumpRevision?: string,
+  ): void {
+    this.transaction(() => {
+      const result = this.db
+        .prepare(
+          `UPDATE wenku_volumes SET cover_rel_path = ?
+           WHERE book_key = ? AND volume_key = ?`,
+        )
+        .run(coverRelPath, bookKey, volumeKey) as { changes?: number | bigint };
+      const changed = Number(result?.changes ?? 0) > 0;
+      if (changed && bumpRevision !== undefined) {
+        this.updateContentRevision(bookKey, bumpRevision);
+      }
+    });
+  }
+
+  clearWenkuVolumeCoverByRelPath(
+    bookKey: string,
+    coverRelPath: string,
+    bumpRevision?: string,
+  ): void {
+    this.transaction(() => {
+      const row = this.db
+        .prepare(
+          `SELECT volume_key FROM wenku_volumes
+           WHERE book_key = ? AND cover_rel_path = ?
+           LIMIT 1`,
+        )
+        .get(bookKey, coverRelPath) as { volume_key?: unknown } | undefined;
+      if (!row || typeof row.volume_key !== "string") return;
+      this.db
+        .prepare(
+          `UPDATE wenku_volumes SET cover_rel_path = NULL
+           WHERE book_key = ? AND cover_rel_path = ?`,
+        )
+        .run(bookKey, coverRelPath);
       if (bumpRevision !== undefined) {
         this.updateContentRevision(bookKey, bumpRevision);
       }
@@ -1417,6 +1468,104 @@ export class LibraryDb {
     return out;
   }
 
+  /**
+   * Derive structured volume / arc groups for a Web novel from TOC headings.
+   * Returns an empty array when the TOC contains no heading rows.
+   */
+  getWebVolumes(
+    bookKey: string,
+    metaVolumes?: BookVolumeMeta[] | null,
+  ): BookVolumeGroupDto[] {
+    const rows = this.db
+      .prepare(
+        `SELECT t.toc_index, t.chapter_id, t.is_heading, t.title_jp, t.title_zh,
+                b.chapter_id AS blob_chapter_id,
+                b.has_gpt AS blob_has_gpt, b.has_sakura AS blob_has_sakura
+         FROM web_toc_items t
+         LEFT JOIN web_chapter_blobs b
+           ON b.book_key = t.book_key AND b.chapter_id = t.chapter_id
+         WHERE t.book_key = ?
+         ORDER BY t.toc_index ASC`,
+      )
+      .all(bookKey) as Array<Record<string, unknown>>;
+
+    const rowIsHeading = (row: Record<string, unknown>): boolean => {
+      const chapterId = typeof row.chapter_id === "string"
+        ? row.chapter_id
+        : null;
+      return Number(row.is_heading ?? 0) !== 0 || !chapterId;
+    };
+    if (!rows.some(rowIsHeading)) return [];
+
+    const metaList = Array.isArray(metaVolumes) ? metaVolumes : [];
+    const normalized = (value: string | null | undefined): string =>
+      typeof value === "string" ? value.trim() : "";
+    const groups: BookVolumeGroupDto[] = [];
+    let current: BookVolumeGroupDto | null = null;
+
+    for (const row of rows) {
+      const tocIndex = Number(row.toc_index ?? 0);
+      const chapterId = typeof row.chapter_id === "string" ? row.chapter_id : null;
+      const isHeading = rowIsHeading(row);
+      if (isHeading) {
+        if (current) groups.push(current);
+        const titleJp = typeof row.title_jp === "string" ? row.title_jp : "";
+        const titleZh = typeof row.title_zh === "string" ? row.title_zh : null;
+        const generatedKey = `vol-${String(groups.length + 1).padStart(2, "0")}`;
+        let matched = metaList.find((mv) => mv.volumeKey === generatedKey);
+        if (!matched) {
+          const headingTitles = [normalized(titleJp), normalized(titleZh)]
+            .filter((value) => value.length > 0);
+          matched = metaList.find((mv) => {
+            const metaTitles = [normalized(mv.title), normalized(mv.titleZh)]
+              .filter((value) => value.length > 0);
+            return metaTitles.some((title) => headingTitles.includes(title));
+          });
+        }
+        const matchedKey = matched && typeof matched.volumeKey === "string" &&
+            matched.volumeKey.length > 0
+          ? matched.volumeKey
+          : null;
+        const volumeKey = matchedKey ?? generatedKey;
+        const title = titleJp || titleZh || volumeKey;
+        const resolvedTitleZh = titleZh;
+        const coverFile = matched?.coverFile;
+        const hasCover = typeof coverFile === "string" &&
+          coverFile.trim().length > 0;
+        current = {
+          volumeKey,
+          title,
+          titleZh: resolvedTitleZh,
+          hasCover,
+          coverUrl: hasCover
+            ? `/api/books/${encodeURIComponent(bookKey)}/cover?volumeKey=${
+              encodeURIComponent(volumeKey)
+            }`
+            : null,
+          chapterCount: 0,
+          downloadedCount: 0,
+          gptCount: 0,
+          sakuraCount: 0,
+          startTocIndex: tocIndex,
+          endTocIndex: tocIndex,
+        };
+      } else if (current) {
+        current.chapterCount += 1;
+        current.endTocIndex = tocIndex;
+        const downloaded = row.blob_chapter_id !== null &&
+          row.blob_chapter_id !== undefined &&
+          typeof row.blob_chapter_id === "string";
+        if (downloaded) {
+          current.downloadedCount += 1;
+          if (Number(row.blob_has_gpt ?? 0) !== 0) current.gptCount += 1;
+          if (Number(row.blob_has_sakura ?? 0) !== 0) current.sakuraCount += 1;
+        }
+      }
+    }
+    if (current) groups.push(current);
+    return groups;
+  }
+
   private mapWebBlobRow(row: Record<string, unknown>): WebChapterBlobInfo {
     return {
       packFile: String(row.pack_file ?? ""),
@@ -1463,7 +1612,10 @@ export class LibraryDb {
 
   private mapWenkuVolumeRow(
     row: Record<string, unknown>,
-  ): WenkuVolumeDto & { relPath: string | null } {
+  ): WenkuVolumeDto & {
+    relPath: string | null;
+    coverRelPath: string | null;
+  } {
     const coverRel = typeof row.cover_rel_path === "string"
       ? row.cover_rel_path
       : null;
@@ -1476,7 +1628,7 @@ export class LibraryDb {
       titleZh: typeof row.title_zh === "string" ? row.title_zh : null,
       format: String(row.format ?? "epub") as WenkuVolumeDto["format"],
       status: String(row.status ?? "pending") as WenkuVolumeDto["status"],
-      hasCover: !!coverRel && coverRel.length > 0,
+      hasCover: Boolean(coverRel && coverRel.length > 0),
       coverUrl: null,
       totalCount: Number(row.total_count ?? 0),
       gptCount: Number(row.gpt_count ?? 0),
@@ -1487,10 +1639,13 @@ export class LibraryDb {
       builtAt: typeof row.built_at === "string" ? row.built_at : null,
       toc: Array.isArray(toc) ? toc : [],
       relPath: typeof row.rel_path === "string" ? row.rel_path : null,
+      coverRelPath: coverRel,
     };
   }
 
-  getWenkuVolumes(bookKey: string): WenkuVolumeDto[] {
+  getWenkuVolumes(
+    bookKey: string,
+  ): (WenkuVolumeDto & { coverRelPath: string | null })[] {
     const rows = this.db
       .prepare(
         "SELECT * FROM wenku_volumes WHERE book_key = ? ORDER BY sort_order ASC, volume_key ASC",
@@ -1506,7 +1661,10 @@ export class LibraryDb {
   getWenkuVolume(
     bookKey: string,
     volumeKey: string,
-  ): (WenkuVolumeDto & { relPath: string | null }) | null {
+  ): (WenkuVolumeDto & {
+    relPath: string | null;
+    coverRelPath: string | null;
+  }) | null {
     const row = this.db
       .prepare(
         "SELECT * FROM wenku_volumes WHERE book_key = ? AND volume_key = ?",

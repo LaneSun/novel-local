@@ -3,11 +3,14 @@
 import type {
   AuthStatusDto,
   RebuildStateSnapshotDto,
+  SyncAutoRetryItemDto,
   SyncJobSummaryDto,
+  SyncLaneSnapshotDto,
   SyncLogEntryDto,
   SyncQueueItemDto,
   SyncStateSnapshotDto,
 } from "./api.ts";
+import type { ManualRetryItem, SyncLane } from "./models.ts";
 
 export type SyncWarningCode =
   | "WENKU_UNTRANSLATED_0_0"
@@ -39,18 +42,25 @@ export type ServerSseEvent =
         | "sync.job_failed"
         | "sync.job_cancelled";
       ts: string;
+      lane: SyncLane;
       job: SyncJobSummaryDto;
       queue: SyncQueueItemDto[];
+      lanes: {
+        web: SyncLaneSnapshotDto;
+        wenku: SyncLaneSnapshotDto;
+      };
     }
   | {
       type: "sync.phase_changed";
       ts: string;
+      lane: SyncLane;
       jobId: string;
       phase: SyncJobSummaryDto["phase"];
     }
   | {
       type: "sync.book_progress";
       ts: string;
+      lane: SyncLane;
       jobId: string;
       bookKey: string;
       title: string;
@@ -75,10 +85,17 @@ export type ServerSseEvent =
   | {
       type: "sync.item_warning";
       ts: string;
+      lane: SyncLane;
       jobId: string;
       bookKey: string;
       code: SyncWarningCode;
       message: string;
+    }
+  | {
+      type: "sync.retry_updated";
+      ts: string;
+      autoRetryQueue: SyncAutoRetryItemDto[];
+      manualRetryQueue: ManualRetryItem[];
     }
   | {
       type: "sync.schedule_updated";

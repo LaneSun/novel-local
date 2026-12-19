@@ -1,17 +1,24 @@
-// Novelia Delta Sync Engine (Wave 2B)
+// Novelia Delta Sync Engine
 //
-// Single-flight FIFO sync worker with deduplicating queue, pause/resume/cancel,
-// web 3-tier delta downloads, Wenku volume Plan-A merges, and SSE progress.
+// Two independent parallel lanes (Web + Wenku) with per-lane FIFO queues,
+// pause/resume/cancel, per-lane auto-retry queues with exponential backoff,
+// persistent manual retry queue, web 3-tier delta downloads, Wenku canonical
+// JSONL volume merges, and SSE progress.
 
 import { join } from "@std/path";
-import { unzipSync } from "fflate";
 import type {
+  SyncAutoRetryItemDto,
   SyncJobSummaryDto,
+  SyncLaneSnapshotDto,
+  SyncLaneTriggerItem,
   SyncLogEntryDto,
   SyncMode,
   SyncQueueItemDto,
+  SyncRetryDismissRequest,
+  SyncRetryRequest,
   SyncStateSnapshotDto,
   SyncTriggerRequest,
+  SyncTriggerResponse,
 } from "@shared/api.ts";
 import type { ServerSseEvent, SyncWarningCode } from "@shared/sse.ts";
 import {
@@ -19,10 +26,14 @@ import {
   makeWenkuBookKey,
   parseBookKey,
   safePathSegment,
+  type BookVolumeMeta,
   type LangKey,
+  type ManualRetryItem,
   type NoveliaEpubMergeManifest,
   type ReadingProgress,
+  type SyncLane,
   type SyncRunRecord,
+  type SyncStatusDiskState,
   type WebNovelAuthor,
   type WebNovelDiskMeta,
   type WebNovelTocItem,
@@ -48,11 +59,14 @@ import {
 import {
   foldersPath,
   progressPath,
+  syncStatusPath,
   toRelPath,
   webMetaPath,
   webPackPath,
   wenkuBookDir,
   wenkuMetaPath,
+  wenkuVolumeAssetsDir,
+  wenkuVolumeCoverPath,
   wenkuVolumeFilePath,
   wenkuVolumeMetaPath,
 } from "../storage/paths.ts";
@@ -73,12 +87,9 @@ import {
 import {
   EpubMergeAlignmentError,
   escapeNoveliaChapterId,
-  mergeWenkuPlanAEpub,
-  PLAN_A_MANIFEST_PATH,
-  type MergeWenkuEpubResult,
 } from "../merger/epub_merger.ts";
+import { convertWenkuEpubToJsonl } from "../merger/wenku_epub_to_jsonl.ts";
 import { mergeWenkuPlanATxt } from "../merger/txt_merger.ts";
-import { validateAndParseEpub } from "../import/epub_parser.ts";
 import type { SseEventHub } from "./event_hub.ts";
 
 const encoder = new TextEncoder();
@@ -115,10 +126,7 @@ export class SyncEngineError extends Error {
   }
 }
 
-export interface SyncTriggerResult {
-  status: "started" | "queued" | "coalesced";
-  jobId: string;
-}
+export type SyncTriggerResult = SyncTriggerResponse;
 
 export interface SyncEngineOptions {
   store: NovelStore;
@@ -144,10 +152,13 @@ export interface SyncEngineOptions {
   progressEmitIntervalMs?: number;
   flushChapterBatchSize?: number;
   flushIntervalMs?: number;
+  retryBackoffBaseMs?: number;
+  maxAutoRetries?: number;
 }
 
 interface EngineJob {
   jobId: string;
+  lane: SyncLane;
   scope: SyncScope;
   targetId: string | null;
   mode: SyncMode;
@@ -184,6 +195,7 @@ interface SyncTarget {
   novelId?: string;
   wenkuId?: string;
   outline?: RemoteWebNovelOutline;
+  title?: string;
   folderTitles: string[];
 }
 
@@ -193,10 +205,23 @@ interface JobContext {
   folderTitlesByBook: Map<string, string[]>;
 }
 
+interface AutoRetryEntry extends SyncAutoRetryItemDto {
+  target: SyncTarget;
+}
+
+interface LaneRuntime {
+  lane: SyncLane;
+  activeJob: EngineJob | null;
+  queue: EngineJob[];
+  workerPromise: Promise<void> | null;
+  autoRetryQueue: AutoRetryEntry[];
+}
+
 type BookOutcome =
   | { kind: "success" }
   | { kind: "skipped_disabled" }
-  | { kind: "nsfw_skipped" };
+  | { kind: "nsfw_skipped" }
+  | { kind: "partial_failure"; code: string; message: string };
 
 function abortError(): DOMException {
   return new DOMException("The operation was aborted.", "AbortError");
@@ -337,9 +362,11 @@ export class SyncEngine {
   private scheduleProvider: (() => SyncStateSnapshotDto["schedule"]) | null;
   private fallbackSchedule: SyncStateSnapshotDto["schedule"] = defaultSchedule();
 
-  private queue: EngineJob[] = [];
-  private activeJob: EngineJob | null = null;
-  private workerPromise: Promise<void> | null = null;
+  private readonly lanes: Map<SyncLane, LaneRuntime>;
+  private manualRetryQueue: ManualRetryItem[] = [];
+  private readonly retryBackoffBaseMs: number;
+  private readonly maxAutoRetries: number;
+  private statusWriteChain: Promise<void> = Promise.resolve();
   private idleWaiters: Array<() => void> = [];
 
   private recentLogs: SyncLogEntryDto[] = [];
@@ -367,7 +394,43 @@ export class SyncEngine {
       0,
       options.flushIntervalMs ?? DEFAULT_FLUSH_INTERVAL_MS,
     );
+    this.retryBackoffBaseMs = Math.max(
+      0,
+      options.retryBackoffBaseMs ?? 5_000,
+    );
+    this.maxAutoRetries = Math.max(
+      1,
+      Math.trunc(options.maxAutoRetries ?? 3),
+    );
+    this.lanes = new Map<SyncLane, LaneRuntime>([
+      [
+        "web",
+        {
+          lane: "web",
+          activeJob: null,
+          queue: [],
+          workerPromise: null,
+          autoRetryQueue: [],
+        },
+      ],
+      [
+        "wenku",
+        {
+          lane: "wenku",
+          activeJob: null,
+          queue: [],
+          workerPromise: null,
+          autoRetryQueue: [],
+        },
+      ],
+    ]);
     this.scheduleProvider = options.getScheduleSnapshot ?? null;
+  }
+
+  private getLane(lane: SyncLane): LaneRuntime {
+    const runtime = this.lanes.get(lane);
+    if (!runtime) throw new SyncEngineError("INVALID_LANE", 400);
+    return runtime;
   }
 
   setScheduleProvider(fn: () => SyncStateSnapshotDto["schedule"]): void {
@@ -386,8 +449,17 @@ export class SyncEngine {
   }
 
   async initHistory(): Promise<void> {
-    const status = await this.store.readSyncStatus();
-    this.history = Array.isArray(status.history) ? status.history.slice(0, MAX_HISTORY) : [];
+    const status = await this.readSyncStatusFull();
+    this.history = Array.isArray(status.history)
+      ? status.history.slice(0, MAX_HISTORY)
+      : [];
+    const deduped = new Map<string, ManualRetryItem>();
+    for (const item of status.manualRetryQueue ?? []) {
+      if (!item || typeof item.bookKey !== "string" || !item.bookKey) continue;
+      if (item.lane !== "web" && item.lane !== "wenku") continue;
+      deduped.set(item.bookKey, { ...item });
+    }
+    this.manualRetryQueue = Array.from(deduped.values());
     this.fallbackSchedule = {
       ...this.fallbackSchedule,
       lastRunAt: status.lastScheduledRunAt ?? null,
@@ -403,6 +475,128 @@ export class SyncEngine {
     } catch {
       // Keep defaults when settings cannot be read.
     }
+  }
+
+  // -------------------------------------------------------------------------
+  // Sync status persistence (history + schedule + manual retry queue)
+  // -------------------------------------------------------------------------
+
+  private async readManualRetryQueueFromDisk(): Promise<ManualRetryItem[]> {
+    try {
+      const text = await Deno.readTextFile(syncStatusPath(this.store.dataRoot));
+      const parsed = JSON.parse(text) as Partial<SyncStatusDiskState> | null;
+      if (parsed && Array.isArray(parsed.manualRetryQueue)) {
+        return parsed.manualRetryQueue.filter((item) =>
+          !!item && typeof item === "object" &&
+          typeof item.bookKey === "string" && item.bookKey.length > 0 &&
+          (item.lane === "web" || item.lane === "wenku")
+        ) as ManualRetryItem[];
+      }
+    } catch (err) {
+      if (
+        !(err instanceof Deno.errors.NotFound) &&
+        !(err instanceof Deno.errors.NotADirectory) &&
+        !(err instanceof SyntaxError)
+      ) {
+        // Fall through to in-memory/empty queue.
+      }
+    }
+    return [];
+  }
+
+  private async readSyncStatusFull(): Promise<SyncStatusDiskState> {
+    const status = await this.store.readSyncStatus();
+    const rawManual = await this.readManualRetryQueueFromDisk();
+    const storeManual = Array.isArray(
+        (status as SyncStatusDiskState & { manualRetryQueue?: unknown })
+          .manualRetryQueue,
+      )
+      ? ((status as SyncStatusDiskState).manualRetryQueue ?? [])
+      : [];
+    return {
+      schemaVersion: 1,
+      lastScheduledRunAt: status.lastScheduledRunAt ?? null,
+      nextScheduledRunAt: status.nextScheduledRunAt ?? null,
+      history: Array.isArray(status.history) ? status.history : [],
+      manualRetryQueue: rawManual.length > 0 ? rawManual : storeManual,
+    };
+  }
+
+  private async mutateSyncStatus(
+    mutator: (disk: SyncStatusDiskState) => SyncStatusDiskState,
+  ): Promise<void> {
+    const run = async (): Promise<void> => {
+      const disk = await this.readSyncStatusFull();
+      const next = mutator(disk);
+      await this.store.writeSyncStatus({
+        schemaVersion: 1,
+        lastScheduledRunAt: next.lastScheduledRunAt ?? null,
+        nextScheduledRunAt: next.nextScheduledRunAt ?? null,
+        history: Array.isArray(next.history) ? next.history : [],
+        manualRetryQueue: Array.isArray(next.manualRetryQueue)
+          ? next.manualRetryQueue.map((item) => ({ ...item }))
+          : [],
+      });
+    };
+    const chained = this.statusWriteChain.then(run, run);
+    this.statusWriteChain = chained.catch(() => {});
+    await chained;
+  }
+
+  private async persistManualRetryQueue(job?: EngineJob | null): Promise<void> {
+    const snapshot = this.manualRetryQueue.map((item) => ({ ...item }));
+    try {
+      await this.mutateSyncStatus((disk) => ({
+        ...disk,
+        manualRetryQueue: snapshot,
+      }));
+    } catch (err) {
+      if (job) {
+        this.appendLog(
+          job,
+          "warn",
+          `Failed to persist manual retry queue: ${errorMessage(err)}`,
+          { code: "RETRY_PERSIST_FAILED" },
+        );
+      }
+    }
+  }
+
+  private emitRetryUpdated(): void {
+    this.events.publish({
+      type: "sync.retry_updated",
+      ts: this.nowIso(),
+      autoRetryQueue: this.getAutoRetrySnapshot(),
+      manualRetryQueue: this.manualRetryQueue.map((item) => ({ ...item })),
+    });
+  }
+
+  private getAutoRetrySnapshot(): SyncAutoRetryItemDto[] {
+    const all: SyncAutoRetryItemDto[] = [];
+    for (const lane of ["web", "wenku"] as const) {
+      for (const item of this.getLane(lane).autoRetryQueue) {
+        all.push({
+          bookKey: item.bookKey,
+          lane: item.lane,
+          title: item.title,
+          mode: item.mode,
+          attempt: item.attempt,
+          maxAttempts: item.maxAttempts,
+          nextRetryAt: item.nextRetryAt,
+          lastErrorCode: item.lastErrorCode,
+          lastErrorMessage: item.lastErrorMessage,
+          failedAt: item.failedAt,
+        });
+      }
+    }
+    all.sort((a, b) => {
+      const at = Date.parse(a.nextRetryAt);
+      const bt = Date.parse(b.nextRetryAt);
+      const av = Number.isFinite(at) ? at : 0;
+      const bv = Number.isFinite(bt) ? bt : 0;
+      return av - bv;
+    });
+    return all;
   }
 
   // -------------------------------------------------------------------------
@@ -454,6 +648,7 @@ export class SyncEngine {
     const event: ServerSseEvent = {
       type: "sync.item_warning",
       ts: this.nowIso(),
+      lane: job.lane,
       jobId: job.jobId,
       bookKey,
       code,
@@ -468,6 +663,7 @@ export class SyncEngine {
     this.events.publish({
       type: "sync.phase_changed",
       ts: this.nowIso(),
+      lane: job.lane,
       jobId: job.jobId,
       phase,
     });
@@ -476,6 +672,7 @@ export class SyncEngine {
   private toJobSummary(job: EngineJob): SyncJobSummaryDto {
     return {
       jobId: job.jobId,
+      lane: job.lane,
       scope: job.scope,
       targetId: job.targetId,
       mode: job.mode,
@@ -501,11 +698,30 @@ export class SyncEngine {
   private toQueueItem(job: EngineJob): SyncQueueItemDto {
     return {
       jobId: job.jobId,
+      lane: job.lane,
       scope: job.scope,
       targetId: job.targetId,
       mode: job.mode,
       trigger: job.trigger,
       queuedAt: job.queuedAt,
+    };
+  }
+
+  private toLaneSnapshot(runtime: LaneRuntime): SyncLaneSnapshotDto {
+    return {
+      lane: runtime.lane,
+      activeJob: runtime.activeJob ? this.toJobSummary(runtime.activeJob) : null,
+      queue: runtime.queue.map((item) => this.toQueueItem(item)),
+    };
+  }
+
+  private getLanesSnapshot(): {
+    web: SyncLaneSnapshotDto;
+    wenku: SyncLaneSnapshotDto;
+  } {
+    return {
+      web: this.toLaneSnapshot(this.getLane("web")),
+      wenku: this.toLaneSnapshot(this.getLane("wenku")),
     };
   }
 
@@ -520,12 +736,20 @@ export class SyncEngine {
       | "sync.job_cancelled",
     job: EngineJob,
   ): void {
-    const event = {
+    const webQueue = this.getLane("web").queue.map((item) =>
+      this.toQueueItem(item)
+    );
+    const wenkuQueue = this.getLane("wenku").queue.map((item) =>
+      this.toQueueItem(item)
+    );
+    const event: ServerSseEvent = {
       type,
       ts: this.nowIso(),
+      lane: job.lane,
       job: this.toJobSummary(job),
-      queue: this.queue.map((item) => this.toQueueItem(item)),
-    } as ServerSseEvent;
+      queue: [...webQueue, ...wenkuQueue],
+      lanes: this.getLanesSnapshot(),
+    };
     this.events.publish(event);
   }
 
@@ -558,6 +782,7 @@ export class SyncEngine {
     const event: ServerSseEvent = {
       type: "sync.book_progress",
       ts: now.toISOString(),
+      lane: job.lane,
       jobId: job.jobId,
       bookKey: info.bookKey,
       title: info.title,
@@ -628,25 +853,102 @@ export class SyncEngine {
     return await this.awaitAbortable(operation(), signal);
   }
 
+  private async sleepAbortable(
+    job: EngineJob,
+    signal: AbortSignal,
+    ms: number,
+  ): Promise<void> {
+    await this.waitIfPaused(job, signal);
+    this.throwIfAborted(signal);
+    const waitMs = Math.max(0, ms);
+    if (waitMs > 0) {
+      await new Promise<void>((resolve, reject) => {
+        if (signal.aborted) {
+          reject(abortError());
+          return;
+        }
+        const timer = setTimeout(() => {
+          signal.removeEventListener("abort", onAbort);
+          resolve();
+        }, waitMs);
+        const onAbort = () => {
+          clearTimeout(timer);
+          signal.removeEventListener("abort", onAbort);
+          reject(abortError());
+        };
+        signal.addEventListener("abort", onAbort, { once: true });
+      });
+    }
+    await this.waitIfPaused(job, signal);
+    this.throwIfAborted(signal);
+  }
+
+  private async runDiscoveryWithRetry<T>(
+    job: EngineJob,
+    signal: AbortSignal,
+    label: string,
+    operation: () => Promise<T>,
+  ): Promise<T> {
+    let attempt = 0;
+    while (true) {
+      try {
+        return await this.guarded(job, signal, operation);
+      } catch (err) {
+        if (isAbortError(err) || signal.aborted || job.cancelRequested) {
+          throw err;
+        }
+        const code = getErrorCode(err);
+        if (code === "NSFW_AGE_RESTRICTED" || code === "NSFW_ACCOUNT_TOO_YOUNG") {
+          throw err;
+        }
+        if (attempt >= this.maxAutoRetries) throw err;
+        attempt += 1;
+        const delayMs = this.retryBackoffBaseMs * Math.pow(2, attempt - 1);
+        this.appendLog(
+          job,
+          "warn",
+          `${label} failed: ${
+            errorMessage(err)
+          }; retrying (${attempt}/${this.maxAutoRetries}) in ${delayMs}ms`,
+          { code: code ?? "SYNC_DISCOVERY_RETRY" },
+        );
+        await this.sleepAbortable(job, signal, delayMs);
+      }
+    }
+  }
+
   // -------------------------------------------------------------------------
   // Queue / trigger / lifecycle API
   // -------------------------------------------------------------------------
 
+  private resolveTargetLanes(laneFilter: unknown): SyncLane[] {
+    if (
+      laneFilter === undefined || laneFilter === null || laneFilter === "all"
+    ) {
+      return ["web", "wenku"];
+    }
+    if (laneFilter === "web" || laneFilter === "wenku") return [laneFilter];
+    throw new SyncEngineError("INVALID_LANE", 400);
+  }
+
   trigger(
     req: SyncTriggerRequest,
     trigger: "manual" | "scheduled" = "manual",
-  ): SyncTriggerResult {
+  ): SyncTriggerResponse {
     const scope = req?.scope;
     if (scope !== "full" && scope !== "folder" && scope !== "book") {
       throw new SyncEngineError("INVALID_SCOPE", 400);
     }
 
+    const mode = normalizeMode(req.mode);
     let targetId: string | null = null;
+    let lanes: SyncLane[] = ["web", "wenku"];
     if (scope === "folder") {
       if (typeof req.folderId !== "string" || req.folderId.trim().length === 0) {
         throw new SyncEngineError("INVALID_FOLDER_ID", 400);
       }
       targetId = req.folderId;
+      lanes = this.resolveTargetLanes(req.lane);
     } else if (scope === "book") {
       const bookKey = typeof req.bookKey === "string" ? req.bookKey : "";
       const parsed = parseBookKey(bookKey);
@@ -654,42 +956,73 @@ export class SyncEngine {
         throw new SyncEngineError("LOCAL_BOOK_NOT_SYNCABLE", 400);
       }
       targetId = bookKey;
+      lanes = [parsed.kind];
+    } else {
+      lanes = this.resolveTargetLanes(req.lane);
     }
 
-    const mode = normalizeMode(req.mode);
+    const jobs: SyncLaneTriggerItem[] = [];
+    for (const lane of lanes) {
+      jobs.push(this.triggerLane(lane, scope, targetId, mode, trigger));
+    }
+    const status = jobs.some((item) => item.status === "started")
+      ? "started"
+      : jobs.some((item) => item.status === "queued")
+      ? "queued"
+      : "coalesced";
+    return {
+      status,
+      jobId: jobs[0]?.jobId ?? "",
+      jobs,
+    };
+  }
+
+  private triggerLane(
+    lane: SyncLane,
+    scope: SyncScope,
+    targetId: string | null,
+    mode: SyncMode,
+    trigger: "manual" | "scheduled",
+  ): SyncLaneTriggerItem {
+    const runtime = this.getLane(lane);
     const requestedRank = MODE_RANK[mode];
     const sameTarget = (job: EngineJob): boolean =>
       job.scope === scope && (job.targetId ?? null) === (targetId ?? null);
 
     if (trigger === "scheduled" && scope === "full") {
-      if (this.activeJob && this.activeJob.scope === "full") {
-        return { status: "coalesced", jobId: this.activeJob.jobId };
+      if (runtime.activeJob && runtime.activeJob.scope === "full") {
+        return {
+          lane,
+          status: "coalesced",
+          jobId: runtime.activeJob.jobId,
+        };
       }
-      const queuedFull = this.queue.find((job) => job.scope === "full");
+      const queuedFull = runtime.queue.find((job) => job.scope === "full");
       if (queuedFull) {
-        return { status: "coalesced", jobId: queuedFull.jobId };
+        return { lane, status: "coalesced", jobId: queuedFull.jobId };
       }
     }
 
-    const queuedSame = this.queue.find(sameTarget);
+    const queuedSame = runtime.queue.find(sameTarget);
     if (queuedSame) {
       if (requestedRank > MODE_RANK[queuedSame.mode]) {
         queuedSame.mode = mode;
       }
-      return { status: "coalesced", jobId: queuedSame.jobId };
+      return { lane, status: "coalesced", jobId: queuedSame.jobId };
     }
 
     if (
-      this.activeJob &&
-      sameTarget(this.activeJob) &&
-      requestedRank <= MODE_RANK[this.activeJob.mode]
+      runtime.activeJob &&
+      sameTarget(runtime.activeJob) &&
+      requestedRank <= MODE_RANK[runtime.activeJob.mode]
     ) {
-      return { status: "coalesced", jobId: this.activeJob.jobId };
+      return { lane, status: "coalesced", jobId: runtime.activeJob.jobId };
     }
 
     const createdAt = this.nowIso();
     const job: EngineJob = {
       jobId: `sync_${crypto.randomUUID()}`,
+      lane,
       scope,
       targetId,
       mode,
@@ -719,117 +1052,239 @@ export class SyncEngine {
       lastProgressSignature: null,
     };
 
-    if (!this.activeJob && this.queue.length === 0) {
-      this.activateJob(job);
-      this.startWorker();
-      return { status: "started", jobId: job.jobId };
+    if (!runtime.activeJob && runtime.queue.length === 0) {
+      this.activateJob(runtime, job);
+      this.startLaneWorker(lane);
+      return { lane, status: "started", jobId: job.jobId };
     }
 
-    this.queue.push(job);
+    runtime.queue.push(job);
     this.emitJobEvent("sync.job_queued", job);
-    return { status: "queued", jobId: job.jobId };
+    return { lane, status: "queued", jobId: job.jobId };
   }
 
-  private activateJob(job: EngineJob): void {
+  private activateJob(runtime: LaneRuntime, job: EngineJob): void {
     job.status = "running";
     job.startedAt = this.nowIso();
-    this.activeJob = job;
-    this.appendLog(job, "info", `Sync job started (${job.scope}, ${job.mode})`, {
-      code: "SYNC_JOB_STARTED",
-    });
+    runtime.activeJob = job;
+    this.appendLog(
+      job,
+      "info",
+      `Sync job started (${job.scope}, ${job.mode})`,
+      { code: "SYNC_JOB_STARTED" },
+    );
     this.emitJobEvent("sync.job_started", job);
   }
 
-  private startWorker(): void {
-    if (this.workerPromise) return;
-    this.workerPromise = (async () => {
+  private startLaneWorker(lane: SyncLane): void {
+    const runtime = this.getLane(lane);
+    if (runtime.workerPromise) return;
+    runtime.workerPromise = (async () => {
       try {
-        while (this.activeJob || this.queue.length > 0) {
-          if (!this.activeJob) {
-            const next = this.queue.shift();
+        while (runtime.activeJob || runtime.queue.length > 0) {
+          if (!runtime.activeJob) {
+            const next = runtime.queue.shift();
             if (!next) break;
-            this.activateJob(next);
+            this.activateJob(runtime, next);
           }
-          const job = this.activeJob!;
+          const job = runtime.activeJob!;
           await this.executeJob(job);
           await this.finalizeJob(job);
-          if (this.activeJob === job) this.activeJob = null;
+          if (runtime.activeJob === job) runtime.activeJob = null;
         }
       } finally {
-        this.workerPromise = null;
-        if (this.activeJob || this.queue.length > 0) {
-          this.startWorker();
+        runtime.workerPromise = null;
+        if (runtime.activeJob || runtime.queue.length > 0) {
+          this.startLaneWorker(lane);
         } else {
-          this.resolveIdleWaiters();
+          this.maybeResolveIdleWaiters();
         }
       }
     })();
   }
 
-  private resolveIdleWaiters(): void {
+  private isAllIdle(): boolean {
+    for (const runtime of this.lanes.values()) {
+      if (runtime.activeJob || runtime.queue.length > 0 || runtime.workerPromise) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  private maybeResolveIdleWaiters(): void {
+    if (!this.isAllIdle()) return;
     const waiters = this.idleWaiters.splice(0);
     for (const resolve of waiters) resolve();
   }
 
   waitForIdle(): Promise<void> {
-    if (!this.activeJob && this.queue.length === 0 && !this.workerPromise) {
-      return Promise.resolve();
-    }
-    return new Promise<void>((resolve) => {
-      this.idleWaiters.push(resolve);
+    const lanesIdle = this.isAllIdle()
+      ? Promise.resolve()
+      : new Promise<void>((resolve) => {
+        this.idleWaiters.push(resolve);
+      });
+    return lanesIdle.then(async () => {
+      try {
+        await this.statusWriteChain;
+      } catch {
+        // Status persistence failures are logged at the write site.
+      }
     });
   }
 
-  pause(): boolean {
-    const job = this.activeJob;
-    if (!job || job.status !== "running") return false;
-    job.paused = true;
-    job.status = "paused";
-    this.emitJobEvent("sync.job_paused", job);
-    return true;
-  }
-
-  resume(): boolean {
-    const job = this.activeJob;
-    if (!job || job.status !== "paused" || !job.paused) return false;
-    job.paused = false;
-    job.status = "running";
-    const waiters = job.resumeWaiters.splice(0);
-    for (const resolve of waiters) resolve();
-    this.emitJobEvent("sync.job_resumed", job);
-    return true;
-  }
-
-  cancel(): boolean {
-    const job = this.activeJob;
-    if (!job) return false;
-    if (
-      job.status === "completed" ||
-      job.status === "failed" ||
-      job.status === "cancelled"
-    ) {
-      return false;
+  private controlLanes(lane?: SyncLane): LaneRuntime[] {
+    if (lane === undefined) {
+      return [this.getLane("web"), this.getLane("wenku")];
     }
-    job.cancelRequested = true;
-    job.controller.abort();
-    job.paused = false;
-    const waiters = job.resumeWaiters.splice(0);
-    for (const resolve of waiters) resolve();
-    return true;
+    const runtime = this.lanes.get(lane);
+    return runtime ? [runtime] : [];
+  }
+
+  pause(lane?: SyncLane): boolean {
+    let pausedAny = false;
+    for (const runtime of this.controlLanes(lane)) {
+      const job = runtime.activeJob;
+      if (!job || job.status !== "running") continue;
+      job.paused = true;
+      job.status = "paused";
+      this.emitJobEvent("sync.job_paused", job);
+      pausedAny = true;
+    }
+    return pausedAny;
+  }
+
+  resume(lane?: SyncLane): boolean {
+    let resumedAny = false;
+    for (const runtime of this.controlLanes(lane)) {
+      const job = runtime.activeJob;
+      if (!job || job.status !== "paused" || !job.paused) continue;
+      job.paused = false;
+      job.status = "running";
+      const waiters = job.resumeWaiters.splice(0);
+      for (const resolve of waiters) resolve();
+      this.emitJobEvent("sync.job_resumed", job);
+      resumedAny = true;
+    }
+    return resumedAny;
+  }
+
+  cancel(lane?: SyncLane): boolean {
+    let cancelledAny = false;
+    for (const runtime of this.controlLanes(lane)) {
+      const job = runtime.activeJob;
+      if (!job) continue;
+      if (
+        job.status === "completed" ||
+        job.status === "failed" ||
+        job.status === "cancelled"
+      ) {
+        continue;
+      }
+      job.cancelRequested = true;
+      job.controller.abort();
+      job.paused = false;
+      const waiters = job.resumeWaiters.splice(0);
+      for (const resolve of waiters) resolve();
+      cancelledAny = true;
+    }
+    return cancelledAny;
   }
 
   getSnapshot(): SyncStateSnapshotDto {
+    const webRuntime = this.getLane("web");
+    const wenkuRuntime = this.getLane("wenku");
+    const activeJob = webRuntime.activeJob
+      ? this.toJobSummary(webRuntime.activeJob)
+      : wenkuRuntime.activeJob
+      ? this.toJobSummary(wenkuRuntime.activeJob)
+      : null;
+    const queue = [
+      ...webRuntime.queue.map((job) => this.toQueueItem(job)),
+      ...wenkuRuntime.queue.map((job) => this.toQueueItem(job)),
+    ];
     return {
-      activeJob: this.activeJob ? this.toJobSummary(this.activeJob) : null,
-      queue: this.queue.map((job) => this.toQueueItem(job)),
+      activeJob,
+      queue,
+      lanes: this.getLanesSnapshot(),
+      autoRetryQueue: this.getAutoRetrySnapshot(),
+      manualRetryQueue: this.manualRetryQueue.map((item) => ({ ...item })),
       schedule: this.getScheduleSnapshot(),
       recentLogs: [...this.recentLogs],
       history: [...this.history],
     };
   }
 
+  // -------------------------------------------------------------------------
+  // Manual retry queue API
+  // -------------------------------------------------------------------------
+
+  retryManual(req?: SyncRetryRequest): SyncTriggerResponse {
+    const bookKey = typeof req?.bookKey === "string" && req.bookKey.length > 0
+      ? req.bookKey
+      : null;
+    const laneFilter = req?.lane !== undefined ? req.lane : null;
+    const matches = this.manualRetryQueue.filter((item) => {
+      if (bookKey !== null) return item.bookKey === bookKey;
+      if (laneFilter !== null) return item.lane === laneFilter;
+      return true;
+    });
+    if (matches.length === 0) {
+      return { status: "coalesced", jobId: "", jobs: [] };
+    }
+    const matchedKeys = new Set(matches.map((item) => item.bookKey));
+    this.manualRetryQueue = this.manualRetryQueue.filter((item) =>
+      !matchedKeys.has(item.bookKey)
+    );
+    void this.persistManualRetryQueue().catch(() => {});
+    this.emitRetryUpdated();
+
+    const jobs: SyncLaneTriggerItem[] = [];
+    for (const item of matches) {
+      jobs.push(
+        this.triggerLane(
+          item.lane,
+          "book",
+          item.bookKey,
+          item.mode,
+          "manual",
+        ),
+      );
+    }
+    const status = jobs.some((item) => item.status === "started")
+      ? "started"
+      : jobs.some((item) => item.status === "queued")
+      ? "queued"
+      : "coalesced";
+    return {
+      status,
+      jobId: jobs[0]?.jobId ?? "",
+      jobs,
+    };
+  }
+
+  async dismissManualRetry(
+    req?: SyncRetryDismissRequest,
+  ): Promise<{ removed: number }> {
+    const bookKey = typeof req?.bookKey === "string" && req.bookKey.length > 0
+      ? req.bookKey
+      : null;
+    const laneFilter = req?.lane !== undefined ? req.lane : null;
+    const before = this.manualRetryQueue.length;
+    this.manualRetryQueue = this.manualRetryQueue.filter((item) => {
+      if (bookKey !== null) return item.bookKey !== bookKey;
+      if (laneFilter !== null) return item.lane !== laneFilter;
+      return false;
+    });
+    const removed = before - this.manualRetryQueue.length;
+    await this.persistManualRetryQueue();
+    this.emitRetryUpdated();
+    return { removed };
+  }
+
   private async executeJob(job: EngineJob): Promise<void> {
     const signal = job.controller.signal;
+    const runtime = this.getLane(job.lane);
     try {
       await this.runJobBody(job, signal);
       if (job.cancelRequested || signal.aborted) {
@@ -848,6 +1303,11 @@ export class SyncEngine {
         });
       }
     }
+    if (job.cancelRequested || signal.aborted) {
+      if (runtime.autoRetryQueue.length > 0) {
+        await this.drainAutoRetryQueueToManual(job, runtime);
+      }
+    }
   }
 
   private async finalizeJob(job: EngineJob): Promise<void> {
@@ -858,6 +1318,7 @@ export class SyncEngine {
     const status = job.status as SyncRunRecord["status"];
     const record: SyncRunRecord = {
       jobId: job.jobId,
+      lane: job.lane,
       scope: job.scope,
       trigger: job.trigger,
       startedAt: job.startedAt,
@@ -872,12 +1333,14 @@ export class SyncEngine {
     };
     this.history = [record, ...this.history].slice(0, MAX_HISTORY);
     try {
-      const disk = await this.store.readSyncStatus();
-      const nextHistory = [record, ...(Array.isArray(disk.history) ? disk.history : [])]
-        .slice(0, MAX_HISTORY);
-      await this.store.writeSyncStatus({
-        ...disk,
-        history: nextHistory,
+      let nextHistory: SyncRunRecord[] = this.history;
+      await this.mutateSyncStatus((disk) => {
+        nextHistory = [record, ...(Array.isArray(disk.history) ? disk.history : [])]
+          .slice(0, MAX_HISTORY);
+        return {
+          ...disk,
+          history: nextHistory,
+        };
       });
       this.history = nextHistory;
     } catch (err) {
@@ -898,8 +1361,132 @@ export class SyncEngine {
       `Sync job ${status} (${job.scope}, ${job.mode})`,
       { code: `SYNC_JOB_${status.toUpperCase()}` },
     );
-    if (this.activeJob === job) this.activeJob = null;
+    const runtime = this.getLane(job.lane);
+    if (runtime.activeJob === job) runtime.activeJob = null;
     this.emitJobEvent(eventType, job);
+  }
+
+  private resolveTargetTitle(job: EngineJob, target: SyncTarget): string {
+    const currentTitle = job.currentBookKey === target.bookKey
+      ? nonEmptyString(job.currentBookTitle)
+      : null;
+    if (currentTitle && currentTitle !== target.bookKey) return currentTitle;
+    if (nonEmptyString(target.title)) return target.title!;
+    if (currentTitle) return currentTitle;
+    if (target.outline) {
+      return target.outline.titleZh || target.outline.titleJp || target.bookKey;
+    }
+    return target.bookKey;
+  }
+
+  private upsertAutoRetryItem(
+    job: EngineJob,
+    runtime: LaneRuntime,
+    target: SyncTarget,
+    code: string,
+    message: string,
+  ): AutoRetryEntry {
+    const now = this.nowDate();
+    const nowMs = now.getTime();
+    const item: AutoRetryEntry = {
+      bookKey: target.bookKey,
+      lane: job.lane,
+      title: this.resolveTargetTitle(job, target),
+      mode: job.mode,
+      attempt: 1,
+      maxAttempts: this.maxAutoRetries,
+      nextRetryAt: new Date(nowMs + this.retryBackoffBaseMs).toISOString(),
+      lastErrorCode: code,
+      lastErrorMessage: message,
+      failedAt: now.toISOString(),
+      target,
+    };
+    const existingIndex = runtime.autoRetryQueue.findIndex((entry) =>
+      entry.bookKey === target.bookKey
+    );
+    if (existingIndex >= 0) {
+      runtime.autoRetryQueue[existingIndex] = item;
+    } else {
+      runtime.autoRetryQueue.push(item);
+    }
+    this.emitRetryUpdated();
+    return item;
+  }
+
+  private upsertManualRetryItem(
+    entry: Pick<
+      AutoRetryEntry,
+      | "bookKey"
+      | "lane"
+      | "title"
+      | "mode"
+      | "attempt"
+      | "failedAt"
+    >,
+    code: string,
+    message: string,
+  ): void {
+    const nowIso = this.nowIso();
+    const existing = this.manualRetryQueue.find((item) =>
+      item.bookKey === entry.bookKey
+    );
+    if (existing) {
+      existing.lane = entry.lane;
+      existing.title = entry.title;
+      existing.mode = entry.mode;
+      existing.attempts = (Number(existing.attempts) || 0) +
+        Math.max(1, entry.attempt);
+      existing.lastErrorCode = code;
+      existing.lastErrorMessage = message;
+      existing.lastFailedAt = nowIso;
+      return;
+    }
+    this.manualRetryQueue.push({
+      bookKey: entry.bookKey,
+      lane: entry.lane,
+      title: entry.title,
+      mode: entry.mode,
+      attempts: Math.max(1, entry.attempt),
+      lastErrorCode: code,
+      lastErrorMessage: message,
+      firstFailedAt: entry.failedAt || nowIso,
+      lastFailedAt: nowIso,
+    });
+  }
+
+  private removeManualRetryEntry(bookKey: string): boolean {
+    const index = this.manualRetryQueue.findIndex((item) =>
+      item.bookKey === bookKey
+    );
+    if (index < 0) return false;
+    this.manualRetryQueue.splice(index, 1);
+    return true;
+  }
+
+  private async drainAutoRetryQueueToManual(
+    job: EngineJob,
+    runtime: LaneRuntime,
+  ): Promise<void> {
+    if (runtime.autoRetryQueue.length === 0) return;
+    const items = runtime.autoRetryQueue.splice(0);
+    for (const item of items) {
+      this.upsertManualRetryItem(
+        item,
+        item.lastErrorCode,
+        item.lastErrorMessage,
+      );
+    }
+    await this.persistManualRetryQueue(job);
+    this.emitRetryUpdated();
+  }
+
+  private async clearManualRetryOnSuccess(
+    job: EngineJob,
+    bookKey: string,
+  ): Promise<void> {
+    if (!this.removeManualRetryEntry(bookKey)) return;
+    await this.persistManualRetryQueue(job);
+    this.emitRetryUpdated();
   }
 
   // -------------------------------------------------------------------------
@@ -908,7 +1495,12 @@ export class SyncEngine {
 
   private async runJobBody(job: EngineJob, signal: AbortSignal): Promise<void> {
     this.setPhase(job, "authenticating");
-    await this.guarded(job, signal, () => this.auth.getAccessToken());
+    await this.runDiscoveryWithRetry(
+      job,
+      signal,
+      "auth.getAccessToken",
+      () => this.auth.getAccessToken(),
+    );
 
     const context: JobContext = {
       favoredIdToTitle: new Map(),
@@ -926,10 +1518,15 @@ export class SyncEngine {
 
     if (job.scope === "full") {
       this.setPhase(job, "fetching_folders");
-      const favored = await this.guarded(job, signal, () =>
-        this.client.listFavored(signal)
+      const favored = await this.runDiscoveryWithRetry(
+        job,
+        signal,
+        "listFavored",
+        () => this.client.listFavored(signal),
       );
-      const favoredWeb = Array.isArray(favored?.favoredWeb) ? favored.favoredWeb : [];
+      const favoredWeb = Array.isArray(favored?.favoredWeb)
+        ? favored.favoredWeb
+        : [];
       const favoredWenku = Array.isArray(favored?.favoredWenku)
         ? favored.favoredWenku
         : [];
@@ -951,59 +1548,79 @@ export class SyncEngine {
         if (!titles.includes(title)) titles.push(title);
       };
 
-      for (const folder of favoredWeb) {
-        if (!folder || typeof folder.id !== "string" || folder.id.length === 0) {
-          continue;
-        }
-        const list = await this.guarded(job, signal, () =>
-          this.client.listAllFavoredWeb(folder.id, signal)
-        );
-        for (const outline of Array.isArray(list) ? list : []) {
-          if (!outline || !outline.providerId || !outline.novelId) continue;
-          const bookKey = makeWebBookKey(outline.providerId, outline.novelId);
-          addFolderTitle(bookKey, folder.title);
-          if (typeof outline.favored === "string" && outline.favored.length > 0) {
-            const mapped = context.favoredIdToTitle.get(outline.favored);
-            if (mapped) addFolderTitle(bookKey, mapped);
-            else if (!context.favoredIds.has(outline.favored)) {
-              addFolderTitle(bookKey, outline.favored);
-            }
+      if (job.lane === "web") {
+        for (const folder of favoredWeb) {
+          if (
+            !folder || typeof folder.id !== "string" ||
+            folder.id.length === 0
+          ) {
+            continue;
           }
-          addTarget({
-            bookKey,
-            kind: "web",
-            providerId: outline.providerId,
-            novelId: outline.novelId,
-            outline,
-            folderTitles: [],
-          });
-        }
-      }
-
-      for (const folder of favoredWenku) {
-        if (!folder || typeof folder.id !== "string" || folder.id.length === 0) {
-          continue;
-        }
-        const list = await this.guarded(job, signal, () =>
-          this.client.listAllFavoredWenku(folder.id, signal)
-        );
-        for (const outline of Array.isArray(list) ? list : []) {
-          if (!outline || !outline.id) continue;
-          const bookKey = makeWenkuBookKey(outline.id);
-          addFolderTitle(bookKey, folder.title);
-          if (typeof outline.favored === "string" && outline.favored.length > 0) {
-            const mapped = context.favoredIdToTitle.get(outline.favored);
-            if (mapped) addFolderTitle(bookKey, mapped);
-            else if (!context.favoredIds.has(outline.favored)) {
-              addFolderTitle(bookKey, outline.favored);
+          const list = await this.runDiscoveryWithRetry(
+            job,
+            signal,
+            `listAllFavoredWeb(${folder.id})`,
+            () => this.client.listAllFavoredWeb(folder.id, signal),
+          );
+          for (const outline of Array.isArray(list) ? list : []) {
+            if (!outline || !outline.providerId || !outline.novelId) continue;
+            const bookKey = makeWebBookKey(outline.providerId, outline.novelId);
+            addFolderTitle(bookKey, folder.title);
+            if (
+              typeof outline.favored === "string" && outline.favored.length > 0
+            ) {
+              const mapped = context.favoredIdToTitle.get(outline.favored);
+              if (mapped) addFolderTitle(bookKey, mapped);
+              else if (!context.favoredIds.has(outline.favored)) {
+                addFolderTitle(bookKey, outline.favored);
+              }
             }
+            addTarget({
+              bookKey,
+              kind: "web",
+              providerId: outline.providerId,
+              novelId: outline.novelId,
+              outline,
+              title: outline.titleZh || outline.titleJp || bookKey,
+              folderTitles: [],
+            });
           }
-          addTarget({
-            bookKey,
-            kind: "wenku",
-            wenkuId: outline.id,
-            folderTitles: [],
-          });
+        }
+      } else {
+        for (const folder of favoredWenku) {
+          if (
+            !folder || typeof folder.id !== "string" ||
+            folder.id.length === 0
+          ) {
+            continue;
+          }
+          const list = await this.runDiscoveryWithRetry(
+            job,
+            signal,
+            `listAllFavoredWenku(${folder.id})`,
+            () => this.client.listAllFavoredWenku(folder.id, signal),
+          );
+          for (const outline of Array.isArray(list) ? list : []) {
+            if (!outline || !outline.id) continue;
+            const bookKey = makeWenkuBookKey(outline.id);
+            addFolderTitle(bookKey, folder.title);
+            if (
+              typeof outline.favored === "string" && outline.favored.length > 0
+            ) {
+              const mapped = context.favoredIdToTitle.get(outline.favored);
+              if (mapped) addFolderTitle(bookKey, mapped);
+              else if (!context.favoredIds.has(outline.favored)) {
+                addFolderTitle(bookKey, outline.favored);
+              }
+            }
+            addTarget({
+              bookKey,
+              kind: "wenku",
+              wenkuId: outline.id,
+              title: outline.titleZh || outline.title || bookKey,
+              folderTitles: [],
+            });
+          }
         }
       }
     }
@@ -1011,11 +1628,13 @@ export class SyncEngine {
     this.setPhase(job, "diffing_library");
 
     if (job.scope === "folder") {
-      const list = this.libraryDb.listBooks({ folderId: job.targetId ?? undefined });
+      const list = this.libraryDb.listBooks({
+        folderId: job.targetId ?? undefined,
+      });
       for (const item of list.items) {
         if (item.kind === "local") continue;
         const parsed = parseBookKey(item.bookKey);
-        if (!parsed) continue;
+        if (!parsed || parsed.kind !== job.lane) continue;
         if (parsed.kind === "web") {
           addTarget({
             bookKey: item.bookKey,
@@ -1035,7 +1654,7 @@ export class SyncEngine {
       }
     } else if (job.scope === "book" && job.targetId) {
       const parsed = parseBookKey(job.targetId);
-      if (parsed?.kind === "web") {
+      if (parsed?.kind === job.lane && parsed.kind === "web") {
         addTarget({
           bookKey: job.targetId,
           kind: "web",
@@ -1043,7 +1662,7 @@ export class SyncEngine {
           novelId: parsed.novelId,
           folderTitles: [],
         });
-      } else if (parsed?.kind === "wenku") {
+      } else if (parsed?.kind === job.lane && parsed.kind === "wenku") {
         addTarget({
           bookKey: job.targetId,
           kind: "wenku",
@@ -1054,26 +1673,29 @@ export class SyncEngine {
     }
 
     if (job.scope === "full") {
-      for (const key of this.libraryDb.getAllBookKeysByKind("web")) {
-        const parsed = parseBookKey(key);
-        if (parsed?.kind !== "web") continue;
-        addTarget({
-          bookKey: key,
-          kind: "web",
-          providerId: parsed.providerId,
-          novelId: parsed.novelId,
-          folderTitles: [],
-        });
-      }
-      for (const key of this.libraryDb.getAllBookKeysByKind("wenku")) {
-        const parsed = parseBookKey(key);
-        if (parsed?.kind !== "wenku") continue;
-        addTarget({
-          bookKey: key,
-          kind: "wenku",
-          wenkuId: parsed.wenkuId,
-          folderTitles: [],
-        });
+      if (job.lane === "web") {
+        for (const key of this.libraryDb.getAllBookKeysByKind("web")) {
+          const parsed = parseBookKey(key);
+          if (parsed?.kind !== "web") continue;
+          addTarget({
+            bookKey: key,
+            kind: "web",
+            providerId: parsed.providerId,
+            novelId: parsed.novelId,
+            folderTitles: [],
+          });
+        }
+      } else {
+        for (const key of this.libraryDb.getAllBookKeysByKind("wenku")) {
+          const parsed = parseBookKey(key);
+          if (parsed?.kind !== "wenku") continue;
+          addTarget({
+            bookKey: key,
+            kind: "wenku",
+            wenkuId: parsed.wenkuId,
+            folderTitles: [],
+          });
+        }
       }
     }
 
@@ -1081,6 +1703,16 @@ export class SyncEngine {
       target.folderTitles = context.folderTitlesByBook.get(target.bookKey) ?? [];
     }
     job.booksTotal = targets.length;
+    this.setPhase(job, job.lane === "web" ? "syncing_web" : "syncing_wenku");
+
+    const runtime = this.getLane(job.lane);
+    const runBook = (
+      target: SyncTarget,
+      mode: SyncMode,
+    ): Promise<BookOutcome> =>
+      target.kind === "web"
+        ? this.processWebBook(job, target, mode, context, signal)
+        : this.processWenkuBook(job, target, mode, context, signal);
 
     let consecutiveBookFailures = 0;
     for (let i = 0; i < targets.length; i++) {
@@ -1088,18 +1720,35 @@ export class SyncEngine {
       this.throwIfAborted(signal);
       const target = targets[i];
       try {
-        const outcome = target.kind === "web"
-          ? await this.processWebBook(job, target, job.mode, context, signal)
-          : await this.processWenkuBook(job, target, job.mode, context, signal);
+        const outcome = await runBook(target, job.mode);
         if (outcome.kind === "success") {
           consecutiveBookFailures = 0;
+          await this.clearManualRetryOnSuccess(job, target.bookKey);
+        } else if (outcome.kind === "partial_failure") {
+          this.upsertAutoRetryItem(
+            job,
+            runtime,
+            target,
+            outcome.code,
+            outcome.message,
+          );
         }
       } catch (err) {
-        if (isAbortError(err) || signal.aborted) throw err;
+        if (isAbortError(err) || signal.aborted || job.cancelRequested) {
+          throw err;
+        }
         const code = getErrorCode(err);
-        if (code === "NSFW_AGE_RESTRICTED") {
+        if (
+          code === "NSFW_AGE_RESTRICTED" ||
+          code === "NSFW_ACCOUNT_TOO_YOUNG"
+        ) {
           const message = `NSFW age restriction for ${target.bookKey}`;
-          this.emitItemWarning(job, target.bookKey, "NSFW_ACCOUNT_TOO_YOUNG", message);
+          this.emitItemWarning(
+            job,
+            target.bookKey,
+            "NSFW_ACCOUNT_TOO_YOUNG",
+            message,
+          );
           this.appendLog(job, "warn", message, {
             bookKey: target.bookKey,
             code: "NSFW_ACCOUNT_TOO_YOUNG",
@@ -1113,16 +1762,36 @@ export class SyncEngine {
             bookKey: target.bookKey,
             code: "BOOK_FETCH_ERROR",
           });
+          this.upsertAutoRetryItem(
+            job,
+            runtime,
+            target,
+            "NOT_FOUND",
+            errorMessage(err),
+          );
           continue;
         }
         consecutiveBookFailures += 1;
         const message = errorMessage(err);
-        this.appendLog(job, "warn", `Book sync failed for ${target.bookKey}: ${message}`, {
-          bookKey: target.bookKey,
-          code: "BOOK_FETCH_ERROR",
-        });
+        this.appendLog(
+          job,
+          "warn",
+          `Book sync failed for ${target.bookKey}: ${message}`,
+          {
+            bookKey: target.bookKey,
+            code: "BOOK_FETCH_ERROR",
+          },
+        );
         this.emitItemWarning(job, target.bookKey, "BOOK_FETCH_ERROR", message);
+        this.upsertAutoRetryItem(
+          job,
+          runtime,
+          target,
+          code ?? "BOOK_FETCH_ERROR",
+          message,
+        );
         if (consecutiveBookFailures >= CIRCUIT_BREAKER_THRESHOLD) {
+          await this.drainAutoRetryQueueToManual(job, runtime);
           this.appendLog(job, "error", CIRCUIT_BREAKER_MESSAGE, {
             code: "CIRCUIT_BREAKER",
           });
@@ -1130,6 +1799,157 @@ export class SyncEngine {
         }
       } finally {
         job.booksChecked = i + 1;
+      }
+    }
+
+    if (
+      !job.cancelRequested && !signal.aborted &&
+      runtime.autoRetryQueue.length > 0
+    ) {
+      this.setPhase(job, "retrying");
+      await this.processAutoRetryQueue(job, runtime, context, signal);
+    }
+  }
+
+  private async processAutoRetryQueue(
+    job: EngineJob,
+    runtime: LaneRuntime,
+    context: JobContext,
+    signal: AbortSignal,
+  ): Promise<void> {
+    while (runtime.autoRetryQueue.length > 0) {
+      await this.waitIfPaused(job, signal);
+      this.throwIfAborted(signal);
+
+      let bestIndex = 0;
+      let bestMs = Number.POSITIVE_INFINITY;
+      for (let i = 0; i < runtime.autoRetryQueue.length; i++) {
+        const at = Date.parse(runtime.autoRetryQueue[i].nextRetryAt);
+        const ms = Number.isFinite(at) ? at : 0;
+        if (ms < bestMs) {
+          bestMs = ms;
+          bestIndex = i;
+        }
+      }
+      const item = runtime.autoRetryQueue[bestIndex];
+      const targetMs = Date.parse(item.nextRetryAt);
+      const waitMs = Number.isFinite(targetMs)
+        ? Math.max(0, targetMs - this.nowDate().getTime())
+        : 0;
+      if (waitMs > 0) {
+        await this.sleepAbortable(job, signal, waitMs);
+      }
+      await this.waitIfPaused(job, signal);
+      this.throwIfAborted(signal);
+
+      const currentIndex = runtime.autoRetryQueue.indexOf(item);
+      if (currentIndex < 0) continue;
+
+      let outcome: BookOutcome | null = null;
+      let failureCode: string | null = null;
+      let failureMessage: string | null = null;
+      try {
+        outcome = item.target.kind === "web"
+          ? await this.processWebBook(
+            job,
+            item.target,
+            item.mode,
+            context,
+            signal,
+          )
+          : await this.processWenkuBook(
+            job,
+            item.target,
+            item.mode,
+            context,
+            signal,
+          );
+        if (outcome.kind === "partial_failure") {
+          failureCode = outcome.code;
+          failureMessage = outcome.message;
+        }
+      } catch (err) {
+        if (isAbortError(err) || signal.aborted || job.cancelRequested) {
+          throw err;
+        }
+        const code = getErrorCode(err);
+        if (
+          code === "NSFW_AGE_RESTRICTED" ||
+          code === "NSFW_ACCOUNT_TOO_YOUNG"
+        ) {
+          const idx = runtime.autoRetryQueue.indexOf(item);
+          if (idx >= 0) runtime.autoRetryQueue.splice(idx, 1);
+          const message = `NSFW age restriction for ${item.target.bookKey}`;
+          this.emitItemWarning(
+            job,
+            item.target.bookKey,
+            "NSFW_ACCOUNT_TOO_YOUNG",
+            message,
+          );
+          this.appendLog(job, "warn", message, {
+            bookKey: item.target.bookKey,
+            code: "NSFW_ACCOUNT_TOO_YOUNG",
+          });
+          this.emitRetryUpdated();
+          continue;
+        }
+        failureCode = code ?? "BOOK_FETCH_ERROR";
+        failureMessage = errorMessage(err);
+      }
+
+      if (
+        outcome &&
+        (outcome.kind === "success" ||
+          outcome.kind === "skipped_disabled" ||
+          outcome.kind === "nsfw_skipped")
+      ) {
+        const idx = runtime.autoRetryQueue.indexOf(item);
+        if (idx >= 0) runtime.autoRetryQueue.splice(idx, 1);
+        const manualRemoved = this.removeManualRetryEntry(item.bookKey);
+        this.appendLog(
+          job,
+          "info",
+          `Auto-retry succeeded for ${item.bookKey} (attempt ${item.attempt}/${item.maxAttempts})`,
+          { bookKey: item.bookKey, code: "AUTO_RETRY_SUCCEEDED" },
+        );
+        if (manualRemoved) {
+          await this.persistManualRetryQueue(job);
+        }
+        this.emitRetryUpdated();
+        continue;
+      }
+
+      const code = failureCode ?? "BOOK_FETCH_ERROR";
+      const message = failureMessage ??
+        `Book sync failed for ${item.bookKey}`;
+      if (item.attempt < item.maxAttempts) {
+        item.attempt += 1;
+        const delayMs = this.retryBackoffBaseMs *
+          Math.pow(2, item.attempt - 1);
+        item.nextRetryAt = new Date(
+          this.nowDate().getTime() + delayMs,
+        ).toISOString();
+        item.lastErrorCode = code;
+        item.lastErrorMessage = message;
+        this.appendLog(
+          job,
+          "warn",
+          `Auto-retry failed for ${item.bookKey} (attempt ${item.attempt}/${item.maxAttempts}): ${message}`,
+          { bookKey: item.bookKey, code },
+        );
+        this.emitRetryUpdated();
+      } else {
+        const idx = runtime.autoRetryQueue.indexOf(item);
+        if (idx >= 0) runtime.autoRetryQueue.splice(idx, 1);
+        this.upsertManualRetryItem(item, code, message);
+        await this.persistManualRetryQueue(job);
+        this.emitRetryUpdated();
+        this.appendLog(
+          job,
+          "warn",
+          `Auto-retry exhausted (${item.maxAttempts}/${item.maxAttempts}) for ${item.bookKey}; moved to manual retry queue`,
+          { bookKey: item.bookKey, code },
+        );
       }
     }
   }
@@ -1209,20 +2029,6 @@ export class SyncEngine {
     }
   }
 
-  private async readFileIfExists(path: string): Promise<Uint8Array | null> {
-    try {
-      return await Deno.readFile(path);
-    } catch (err) {
-      if (
-        err instanceof Deno.errors.NotFound ||
-        err instanceof Deno.errors.NotADirectory
-      ) {
-        return null;
-      }
-      throw err;
-    }
-  }
-
   private coverExtension(contentType: string, url: string): string {
     const mime = (contentType ?? "").split(";")[0].trim().toLowerCase();
     switch (mime) {
@@ -1255,6 +2061,77 @@ export class SyncEngine {
     return ".jpg";
   }
 
+  private deriveWebVolumes(
+    toc: WebNovelTocItem[],
+    existingVolumes: BookVolumeMeta[] | null | undefined,
+  ): {
+    volumes: BookVolumeMeta[];
+    chapterVolumes: Map<string, {
+      volumeKey: string;
+      volumeTitle: string;
+      volumeTitleZh: string | null;
+      volumeCover: string | null;
+    }>;
+  } {
+    const existingList = Array.isArray(existingVolumes) ? existingVolumes : [];
+    const normalized = (value: string | null | undefined): string =>
+      typeof value === "string" ? value.trim() : "";
+    const volumes: BookVolumeMeta[] = [];
+    const chapterVolumes = new Map<string, {
+      volumeKey: string;
+      volumeTitle: string;
+      volumeTitleZh: string | null;
+      volumeCover: string | null;
+    }>();
+    let current: BookVolumeMeta | null = null;
+
+    for (const item of toc) {
+      const cid = nonEmptyString(item.chapterId);
+      if (!cid) {
+        const generatedKey = `vol-${
+          String(volumes.length + 1).padStart(2, "0")
+        }`;
+        let matched = existingList.find((vol) =>
+          vol.volumeKey === generatedKey
+        );
+        if (!matched) {
+          const headingTitles = [
+            normalized(item.titleJp),
+            normalized(item.titleZh),
+          ].filter((value) => value.length > 0);
+          matched = existingList.find((vol) => {
+            const metaTitles = [normalized(vol.title), normalized(vol.titleZh)]
+              .filter((value) => value.length > 0);
+            return metaTitles.some((title) => headingTitles.includes(title));
+          });
+        }
+        const volumeKey = matched?.volumeKey?.trim()
+          ? matched.volumeKey
+          : generatedKey;
+        const title = item.titleJp || item.titleZh || volumeKey;
+        const volume: BookVolumeMeta = {
+          volumeKey,
+          title,
+          titleZh: item.titleZh ?? null,
+          coverFile: matched?.coverFile ?? null,
+          chapterCount: 0,
+        };
+        volumes.push(volume);
+        current = volume;
+      } else if (current) {
+        current.chapterCount = (current.chapterCount ?? 0) + 1;
+        chapterVolumes.set(cid, {
+          volumeKey: current.volumeKey,
+          volumeTitle: current.title,
+          volumeTitleZh: current.titleZh ?? null,
+          volumeCover: current.coverFile ?? null,
+        });
+      }
+    }
+
+    return { volumes, chapterVolumes };
+  }
+
   // -------------------------------------------------------------------------
   // Web novel 3-tier delta sync
   // -------------------------------------------------------------------------
@@ -1283,7 +2160,9 @@ export class SyncEngine {
       return { kind: "skipped_disabled" };
     }
 
-    this.setPhase(job, "syncing_web");
+    if (job.phase !== "retrying") {
+      this.setPhase(job, "syncing_web");
+    }
 
     const initialTitle = existingMeta?.titleZh || existingMeta?.titleJp ||
       target.outline?.titleZh || target.outline?.titleJp || bookKey;
@@ -1383,6 +2262,11 @@ export class SyncEngine {
       });
     }
 
+    const { volumes, chapterVolumes } = this.deriveWebVolumes(
+      toc,
+      existingMeta?.volumes ?? null,
+    );
+
     // First-time-only folder hydration; never overwrite local user folders.
     let localFolders: string[];
     let foldersHydratedAt: string | null;
@@ -1406,6 +2290,8 @@ export class SyncEngine {
 
     let chaptersDownloaded = 0;
     let allSucceeded = true;
+    let partialFailureCode: string | null = null;
+    let partialFailureMessage: string | null = null;
     let lastCompletedUnits = 0;
     let lastTotalUnits = 0;
     const bookRevision = this.nextRevision(bookKey);
@@ -1430,6 +2316,7 @@ export class SyncEngine {
       introductionZh: remote.introductionZh ?? null,
       glossary: remote.glossary ?? {},
       toc,
+      volumes,
       chapterSeqMap,
       nextChapterSeq,
       localFolders,
@@ -1518,19 +2405,33 @@ export class SyncEngine {
         } catch (err) {
           if (isAbortError(err) || signal.aborted) throw err;
           const code = getErrorCode(err);
-          if (code === "UPSTREAM_5XX" || code === "NETWORK") {
-            allSucceeded = false;
-            const message = `Failed to download chapter ${cid} of ${bookKey}: ${
-              errorMessage(err)
-            }`;
-            this.appendLog(job, "warn", message, {
-              bookKey,
-              code: "CHAPTER_UPSTREAM_5XX",
-            });
-            this.emitItemWarning(job, bookKey, "CHAPTER_UPSTREAM_5XX", message);
-            return null;
+          if (
+            code === "NSFW_AGE_RESTRICTED" ||
+            code === "NSFW_ACCOUNT_TOO_YOUNG"
+          ) {
+            throw err;
           }
-          throw err;
+          allSucceeded = false;
+          const transient = code === "UPSTREAM_5XX" || code === "NETWORK";
+          const outcomeCode = transient
+            ? "CHAPTER_UPSTREAM_5XX"
+            : (code ?? "CHAPTER_FETCH_FAILED");
+          const message = `Failed to download chapter ${cid} of ${bookKey}: ${
+            errorMessage(err)
+          }`;
+          if (partialFailureCode === null) {
+            partialFailureCode = outcomeCode;
+            partialFailureMessage = message;
+          }
+          const warningCode: SyncWarningCode = transient
+            ? "CHAPTER_UPSTREAM_5XX"
+            : "BOOK_FETCH_ERROR";
+          this.appendLog(job, "warn", message, {
+            bookKey,
+            code: warningCode,
+          });
+          this.emitItemWarning(job, bookKey, warningCode, message);
+          return null;
         }
 
         const seq = chapterSeqMap[cid] ??
@@ -1570,10 +2471,16 @@ export class SyncEngine {
             }),
           ),
         );
+        const volumeInfo = chapterVolumes.get(cid);
         const record: ChapterJsonlRecord = {
           v: 1,
           seq,
           chapterId: cid,
+          lang: "ja",
+          volumeKey: volumeInfo?.volumeKey ?? null,
+          volumeTitle: volumeInfo?.volumeTitle ?? null,
+          volumeTitleZh: volumeInfo?.volumeTitleZh ?? null,
+          volumeCover: volumeInfo?.volumeCover ?? null,
           titleJp,
           titleZh,
           paragraphs,
@@ -1818,6 +2725,14 @@ export class SyncEngine {
       totalUnits: skipTier2 ? 0 : lastTotalUnits,
     }, true);
 
+    if (!success && partialFailureCode) {
+      return {
+        kind: "partial_failure",
+        code: partialFailureCode,
+        message: partialFailureMessage ??
+          `Partial chapter failure for ${bookKey}`,
+      };
+    }
     return { kind: "success" };
   }
 
@@ -1870,19 +2785,79 @@ export class SyncEngine {
   // Wenku novel volume delta + Plan-A merge
   // -------------------------------------------------------------------------
 
-  private async readEmbeddedWenkuManifest(
-    filePath: string,
-  ): Promise<NoveliaEpubMergeManifest | null> {
-    try {
-      const bytes = await Deno.readFile(filePath);
-      const zip = unzipSync(bytes);
-      const raw = zip[PLAN_A_MANIFEST_PATH];
-      if (!raw) return null;
-      const parsed = JSON.parse(decoder.decode(raw)) as NoveliaEpubMergeManifest;
-      return parsed && typeof parsed === "object" ? parsed : null;
-    } catch {
-      return null;
+  private wenkuOutlineGlossaryDiffersFromRecords(
+    records: ChapterJsonlRecord[],
+    outline: RemoteWenkuTranslateTaskDto,
+    translator: "gpt" | "sakura",
+  ): boolean {
+    const toc = Array.isArray(outline.toc) ? outline.toc : [];
+    if (toc.length === 0) return false;
+    const top = nonEmptyString(outline.glossaryUuid);
+    const resolveRemoteId = (entry: any): string | null => {
+      const id = nonEmptyString(entry?.glossaryId) ??
+        nonEmptyString(entry?.glossaryUuid);
+      if (id !== null) return id;
+      const explicit = entry?.glossaryId !== undefined ||
+        entry?.glossaryUuid !== undefined;
+      return explicit ? null : top;
+    };
+    const hasAnyRemoteId = toc.some((entry) => resolveRemoteId(entry) !== null);
+    if (records.length === 0) return hasAnyRemoteId;
+    const chapters: Record<string, any> = {};
+    for (const record of records) {
+      if (!record || typeof record.chapterId !== "string") continue;
+      chapters[record.chapterId] = {
+        chapterId: record.chapterId,
+        gptGlossaryId: record.gptGlossaryUuid ?? null,
+        sakuraGlossaryId: record.sakuraGlossaryUuid ?? null,
+      };
     }
+    return this.wenkuOutlineGlossaryDiffers(
+      { chapters } as unknown as NoveliaEpubMergeManifest,
+      outline,
+      translator,
+    );
+  }
+
+  private async loadExistingVolumeAssets(
+    dataRoot: string,
+    wenkuId: string,
+    volumeKey: string,
+  ): Promise<Map<string, Uint8Array>> {
+    const assets = new Map<string, Uint8Array>();
+    const dir = wenkuVolumeAssetsDir(dataRoot, wenkuId, volumeKey);
+    const safeSeg = safePathSegment(volumeKey);
+    let entries: Deno.DirEntry[];
+    try {
+      entries = [];
+      for await (const entry of Deno.readDir(dir)) {
+        entries.push(entry);
+      }
+    } catch (err) {
+      if (
+        err instanceof Deno.errors.NotFound ||
+        err instanceof Deno.errors.NotADirectory
+      ) {
+        return assets;
+      }
+      throw err;
+    }
+    for (const entry of entries) {
+      if (!entry.isFile) continue;
+      try {
+        const bytes = await Deno.readFile(join(dir, entry.name));
+        assets.set(`volumes/${safeSeg}.assets/${entry.name}`, bytes);
+      } catch (err) {
+        if (
+          err instanceof Deno.errors.NotFound ||
+          err instanceof Deno.errors.NotADirectory
+        ) {
+          continue;
+        }
+        throw err;
+      }
+    }
+    return assets;
   }
 
   private wenkuOutlineGlossaryDiffers(
@@ -1972,7 +2947,9 @@ export class SyncEngine {
       return { kind: "skipped_disabled" };
     }
 
-    this.setPhase(job, "syncing_wenku");
+    if (job.phase !== "retrying") {
+      this.setPhase(job, "syncing_wenku");
+    }
     const initialTitle = existingMeta?.titleZh || existingMeta?.title || bookKey;
     this.updateBookProgress(job, {
       bookKey,
@@ -2009,6 +2986,27 @@ export class SyncEngine {
     const autoSyncEnabled = existingMeta ? existingMeta.autoSyncEnabled : true;
     const addedAt = existingMeta?.addedAt ?? nowIso;
 
+    const volumeJp = Array.isArray(remote.volumeJp) ? remote.volumeJp : [];
+    const usedVolumeKeys = new Set<string>();
+    const volumePlans = volumeJp.map((vol) => {
+      const isEpub = /\.epub$/i.test(vol.volumeId);
+      const sourceFormat: "epub" | "txt" = isEpub ? "epub" : "txt";
+      const legacyFormat: WenkuVolumeFormat = isEpub ? "epub" : "jsonl";
+      const stripped = vol.volumeId.replace(/\.(epub|txt)$/i, "");
+      let volumeKey = stripped.length > 0 ? safePathSegment(stripped) : "";
+      if (!volumeKey) volumeKey = safePathSegment(vol.volumeId);
+      if (usedVolumeKeys.has(volumeKey)) {
+        let candidate = `${volumeKey}_${legacyFormat}`;
+        let suffix = 2;
+        while (usedVolumeKeys.has(candidate)) {
+          candidate = `${volumeKey}_${legacyFormat}_${suffix++}`;
+        }
+        volumeKey = candidate;
+      }
+      usedVolumeKeys.add(volumeKey);
+      return { vol, volumeKey, sourceFormat };
+    });
+
     // Series cover (best-effort).
     let coverFile: string | null = existingMeta?.coverFile ?? null;
     let coverUrl: string | null = remote.cover ?? existingMeta?.coverUrl ?? null;
@@ -2043,61 +3041,29 @@ export class SyncEngine {
       }
     }
 
-    // Bib volumes + per-volume covers (best-effort).
+    // Bib volumes; per-volume covers are resolved in canonical JSONL volume
+    // processing (embedded EPUB cover first, then best-effort bib URL fetch).
     const remoteBibs = Array.isArray(remote.volumes) ? remote.volumes : [];
     const bibVolumes: WenkuVolumeBibMeta[] = [];
     for (let i = 0; i < remoteBibs.length; i++) {
       const bib = remoteBibs[i];
-      const chosenCoverUrl = nonEmptyString(bib?.coverHires) ??
-        nonEmptyString(bib?.cover);
       const previousBib = existingMeta?.bibVolumes?.[i] ?? null;
-      let bibCoverFile: string | null = previousBib?.coverFile ?? null;
-      let bibCoverUrl: string | null = bib?.cover ?? null;
-      if (chosenCoverUrl) {
-        const existingAbs = bibCoverFile ? join(bookDir, bibCoverFile) : "";
-        const needsDownload = previousBib?.cover !== chosenCoverUrl ||
-          !bibCoverFile || !(await this.fileExists(existingAbs));
-        if (needsDownload) {
-          try {
-            const download = await this.guarded(job, signal, () =>
-              this.client.downloadCover(chosenCoverUrl, signal)
-            );
-            const ext = this.coverExtension(download.contentType, chosenCoverUrl);
-            bibCoverFile = `covers/vol-${i}${ext}`;
-            const absPath = join(bookDir, bibCoverFile);
-            await atomicWriteBytes(dataRoot, absPath, download.bytes);
-            await this.trackFile(bookKey, absPath, "cover");
-            bibCoverUrl = chosenCoverUrl;
-          } catch (err) {
-            if (isAbortError(err) || signal.aborted) throw err;
-            this.appendLog(
-              job,
-              "warn",
-              `Failed to download volume cover ${i} for ${bookKey}: ${
-                errorMessage(err)
-              }`,
-              { bookKey, code: "COVER_DOWNLOAD_FAILED" },
-            );
-          }
-        } else {
-          bibCoverUrl = chosenCoverUrl;
-        }
-      }
       bibVolumes.push({
         asin: bib?.asin,
         title: bib?.title ?? "",
         titleZh: bib?.titleZh ?? null,
-        cover: bibCoverUrl,
-        coverFile: bibCoverFile,
+        cover: bib?.cover ?? previousBib?.cover ?? null,
+        coverFile: previousBib?.coverFile ?? null,
         publisher: bib?.publisher ?? null,
         imprint: bib?.imprint ?? null,
         publishAt: bib?.publishAt ?? null,
       });
     }
 
-    const volumeJp = Array.isArray(remote.volumeJp) ? remote.volumeJp : [];
     const remoteVolumes: WenkuRemoteVolumeStatus[] = [];
     let volumesUpdated = 0;
+    let partialFailureCode: string | null = null;
+    let partialFailureMessage: string | null = null;
     const bookRevision = this.nextRevision(bookKey);
     const buildWenkuMeta = (): WenkuNovelDiskMeta => ({
       schemaVersion: 1,
@@ -2137,85 +3103,101 @@ export class SyncEngine {
       this.libraryDb.upsertWenkuBookMeta(initialMeta, null, bookRevision);
     }
 
-    const usedVolumeKeys = new Set<string>();
-    for (let i = 0; i < volumeJp.length; i++) {
+    for (let i = 0; i < volumePlans.length; i++) {
       await this.waitIfPaused(job, signal);
       this.throwIfAborted(signal);
-      const vol = volumeJp[i];
-      const format: WenkuVolumeFormat = /\.epub$/i.test(vol.volumeId)
-        ? "epub"
-        : "jsonl";
-      const stripped = vol.volumeId.replace(/\.(epub|txt)$/i, "");
-      let volumeKey = stripped.length > 0 ? safePathSegment(stripped) : "";
-      if (!volumeKey) volumeKey = safePathSegment(vol.volumeId);
-      if (usedVolumeKeys.has(volumeKey)) {
-        let candidate = `${volumeKey}_${format}`;
-        let suffix = 2;
-        while (usedVolumeKeys.has(candidate)) {
-          candidate = `${volumeKey}_${format}_${suffix++}`;
-        }
-        volumeKey = candidate;
-      }
-      usedVolumeKeys.add(volumeKey);
+      const plan = volumePlans[i];
+      const vol = plan.vol;
+      const volumeKey = plan.volumeKey;
+      const sourceFormat = plan.sourceFormat;
+      const safeSeg = safePathSegment(volumeKey);
       const bib = bibVolumes[i] ?? null;
       const volTitle = bib?.title && bib.title.trim().length > 0
         ? bib.title
         : volumeKey;
       const volTitleZh = bib?.titleZh ?? null;
-      const coverRel = bib?.coverFile ?? null;
+      const format: WenkuVolumeFormat = "jsonl";
 
-      if (vol.gpt === 0 && vol.sakura === 0) {
-        remoteVolumes.push({
-          volumeId: vol.volumeId,
+      try {
+        if (vol.gpt === 0 && vol.sakura === 0) {
+          remoteVolumes.push({
+            volumeId: vol.volumeId,
+            volumeKey,
+            total: vol.total,
+            gpt: 0,
+            sakura: 0,
+            format,
+            status: "untranslated_remote_only",
+          });
+          this.appendLog(
+            job,
+            "info",
+            `Wenku volume ${vol.volumeId} has 0 GPT / 0 Sakura translations; skipped`,
+            { bookKey, code: "WENKU_UNTRANSLATED_0_0" },
+          );
+          continue;
+        }
+
+        const filePath = wenkuVolumeFilePath(
+          dataRoot,
+          wenkuId,
           volumeKey,
-          total: vol.total,
-          gpt: 0,
-          sakura: 0,
-          format,
-          status: "untranslated_remote_only",
-        });
-        this.appendLog(
-          job,
-          "info",
-          `Wenku volume ${vol.volumeId} has 0 GPT / 0 Sakura translations; skipped`,
-          { bookKey, code: "WENKU_UNTRANSLATED_0_0" },
+          "jsonl",
         );
-        continue;
-      }
+        const legacyEpubPath = wenkuVolumeFilePath(
+          dataRoot,
+          wenkuId,
+          volumeKey,
+          "epub",
+        );
+        const sidecarPath = wenkuVolumeMetaPath(dataRoot, wenkuId, volumeKey);
+        const existingSidecar = await this.store.readWenkuVolumeSidecar(
+          wenkuId,
+          volumeKey,
+        );
+        const volumeExists = await this.fileExists(filePath);
+        const sidecarValid = !!existingSidecar &&
+          existingSidecar.format === "jsonl" &&
+          (existingSidecar.sourceFormat === undefined ||
+            existingSidecar.sourceFormat === sourceFormat) &&
+          existingSidecar.volumeKey === volumeKey &&
+          !!existingSidecar.sourceCounts &&
+          typeof existingSidecar.sourceCounts === "object";
 
-      const filePath = wenkuVolumeFilePath(dataRoot, wenkuId, volumeKey, format);
-      const sidecarPath = wenkuVolumeMetaPath(dataRoot, wenkuId, volumeKey);
-      const existingSidecar = await this.store.readWenkuVolumeSidecar(
-        wenkuId,
-        volumeKey,
-      );
-      const volumeExists = await this.fileExists(filePath);
-      const sidecarValid = !!existingSidecar &&
-        existingSidecar.format === format &&
-        existingSidecar.volumeKey === volumeKey &&
-        !!existingSidecar.sourceCounts &&
-        typeof existingSidecar.sourceCounts === "object";
+        let needGpt = false;
+        let needSakura = false;
+        let gptOutline: RemoteWenkuTranslateTaskDto | null = null;
+        let sakuraOutline: RemoteWenkuTranslateTaskDto | null = null;
+        let gptOutlineAttempted = false;
+        let sakuraOutlineAttempted = false;
+        let existingRecords: ChapterJsonlRecord[] = [];
+        let existingAssets = new Map<string, Uint8Array>();
 
-      let needGpt = false;
-      let needSakura = false;
-      let gptOutline: RemoteWenkuTranslateTaskDto | null = null;
-      let sakuraOutline: RemoteWenkuTranslateTaskDto | null = null;
-      let gptOutlineAttempted = false;
-      let sakuraOutlineAttempted = false;
+        if (volumeExists) {
+          try {
+            const entries = await readJsonlWithOffsets(filePath);
+            existingRecords = entries.map((entry) => entry.record);
+          } catch {
+            existingRecords = [];
+          }
+          if (sourceFormat === "epub") {
+            existingAssets = await this.loadExistingVolumeAssets(
+              dataRoot,
+              wenkuId,
+              volumeKey,
+            );
+          }
+        }
 
-      if (mode === "force_full" || !sidecarValid || !volumeExists) {
-        needGpt = vol.gpt > 0;
-        needSakura = vol.sakura > 0;
-      } else {
-        needGpt = vol.gpt > 0 && vol.gpt !== existingSidecar!.sourceCounts.gpt;
-        needSakura = vol.sakura > 0 &&
-          vol.sakura !== existingSidecar!.sourceCounts.sakura;
-        if (mode === "check_retranslations") {
-          if (format === "jsonl") {
-            if (vol.gpt > 0) needGpt = true;
-            if (vol.sakura > 0) needSakura = true;
-          } else {
-            const embedded = await this.readEmbeddedWenkuManifest(filePath);
+        if (mode === "force_full" || !sidecarValid || !volumeExists) {
+          needGpt = vol.gpt > 0;
+          needSakura = vol.sakura > 0;
+        } else {
+          needGpt = vol.gpt > 0 &&
+            vol.gpt !== existingSidecar!.sourceCounts.gpt;
+          needSakura = vol.sakura > 0 &&
+            vol.sakura !== existingSidecar!.sourceCounts.sakura;
+          if (mode === "check_retranslations") {
             if (vol.gpt > 0) {
               gptOutlineAttempted = true;
               gptOutline = await this.fetchWenkuOutlineBestEffort(
@@ -2228,7 +3210,11 @@ export class SyncEngine {
               );
               if (
                 gptOutline &&
-                this.wenkuOutlineGlossaryDiffers(embedded, gptOutline, "gpt")
+                this.wenkuOutlineGlossaryDiffersFromRecords(
+                  existingRecords,
+                  gptOutline,
+                  "gpt",
+                )
               ) {
                 needGpt = true;
               }
@@ -2245,16 +3231,422 @@ export class SyncEngine {
               );
               if (
                 sakuraOutline &&
-                this.wenkuOutlineGlossaryDiffers(embedded, sakuraOutline, "sakura")
+                this.wenkuOutlineGlossaryDiffersFromRecords(
+                  existingRecords,
+                  sakuraOutline,
+                  "sakura",
+                )
               ) {
                 needSakura = true;
               }
             }
           }
         }
-      }
 
-      if (!needGpt && !needSakura) {
+        if (!needGpt && !needSakura) {
+          remoteVolumes.push({
+            volumeId: vol.volumeId,
+            volumeKey,
+            total: vol.total,
+            gpt: vol.gpt,
+            sakura: vol.sakura,
+            format,
+            status: "ready",
+          });
+          continue;
+        }
+
+        let gptBytes: Uint8Array | null = null;
+        let sakuraBytes: Uint8Array | null = null;
+        const totalVols = volumeJp.length;
+
+        if (needGpt) {
+          this.updateBookProgress(job, {
+            bookKey,
+            title: bookTitle,
+            stage: "downloading_gpt",
+            completedUnits: i,
+            totalUnits: totalVols,
+          });
+          gptBytes = await this.guarded(job, signal, () =>
+            this.client.downloadWenkuVolumeStream(
+              wenkuId,
+              vol.volumeId,
+              "gpt",
+              signal,
+            )
+          );
+        }
+        if (needSakura) {
+          this.updateBookProgress(job, {
+            bookKey,
+            title: bookTitle,
+            stage: "downloading_sakura",
+            completedUnits: i,
+            totalUnits: totalVols,
+          });
+          sakuraBytes = await this.guarded(job, signal, () =>
+            this.client.downloadWenkuVolumeStream(
+              wenkuId,
+              vol.volumeId,
+              "sakura",
+              signal,
+            )
+          );
+        }
+
+        if (needGpt && !gptOutlineAttempted) {
+          gptOutlineAttempted = true;
+          gptOutline = await this.fetchWenkuOutlineBestEffort(
+            job,
+            signal,
+            wenkuId,
+            vol.volumeId,
+            "gpt",
+            bookKey,
+          );
+        }
+        if (needSakura && !sakuraOutlineAttempted) {
+          sakuraOutlineAttempted = true;
+          sakuraOutline = await this.fetchWenkuOutlineBestEffort(
+            job,
+            signal,
+            wenkuId,
+            vol.volumeId,
+            "sakura",
+            bookKey,
+          );
+        }
+
+        const gptMap = buildWenkuOutlineGlossaryMap(gptOutline);
+        const sakuraMap = buildWenkuOutlineGlossaryMap(sakuraOutline);
+        this.updateBookProgress(job, {
+          bookKey,
+          title: bookTitle,
+          stage: "merging_volume",
+          completedUnits: i,
+          totalUnits: totalVols,
+        });
+
+        if (sourceFormat === "epub") {
+          let volumeCoverRel: string | null = bib?.coverFile ??
+            existingSidecar?.coverFile ?? null;
+          if (volumeCoverRel) {
+            const exists = volumeCoverRel.startsWith("volumes/") &&
+              await this.fileExists(join(bookDir, volumeCoverRel));
+            if (!exists) volumeCoverRel = null;
+          }
+          const result = convertWenkuEpubToJsonl({
+            novelId: wenkuId,
+            volumeId: vol.volumeId,
+            volumeKey,
+            volumeTitle: bib?.title ?? vol.volumeId,
+            volumeTitleZh: bib?.titleZh ?? null,
+            gptEpubBytes: gptBytes,
+            sakuraEpubBytes: sakuraBytes,
+            existingRecords,
+            existingAssets,
+            gptTranslatedChapters: gptMap,
+            sakuraTranslatedChapters: sakuraMap,
+            nowIso: this.nowIso(),
+          });
+
+          let coverRelPath: string | null = volumeCoverRel;
+          if (result.cover) {
+            const coverAbs = wenkuVolumeCoverPath(
+              dataRoot,
+              wenkuId,
+              volumeKey,
+              result.cover.ext,
+            );
+            await atomicWriteBytes(dataRoot, coverAbs, result.cover.bytes);
+            await this.trackFile(bookKey, coverAbs, "wenku_volume_cover");
+            coverRelPath = `volumes/${safeSeg}.cover.${result.cover.ext}`;
+          }
+          if (!coverRelPath) {
+            const recordCover = result.records.find((rec) =>
+              typeof rec.volumeCover === "string" && rec.volumeCover.length > 0
+            )?.volumeCover ?? null;
+            if (
+              recordCover && recordCover.startsWith("volumes/") &&
+              (await this.fileExists(join(bookDir, recordCover)))
+            ) {
+              coverRelPath = recordCover;
+            }
+          }
+          if (!coverRelPath) {
+            const remoteBib = remoteBibs[i] ?? null;
+            const bibCoverUrl = nonEmptyString(remoteBib?.coverHires) ??
+              nonEmptyString(remoteBib?.cover);
+            if (bibCoverUrl) {
+              try {
+                const download = await this.guarded(job, signal, () =>
+                  this.client.downloadCover(bibCoverUrl, signal)
+                );
+                const ext = this.coverExtension(
+                  download.contentType,
+                  bibCoverUrl,
+                ).replace(/^\.+/, "") || "jpg";
+                const coverAbs = wenkuVolumeCoverPath(
+                  dataRoot,
+                  wenkuId,
+                  volumeKey,
+                  ext,
+                );
+                await atomicWriteBytes(dataRoot, coverAbs, download.bytes);
+                await this.trackFile(bookKey, coverAbs, "wenku_volume_cover");
+                coverRelPath = `volumes/${safeSeg}.cover.${ext}`;
+              } catch (err) {
+                if (isAbortError(err) || signal.aborted) throw err;
+                this.appendLog(
+                  job,
+                  "warn",
+                  `Failed to download volume cover ${i} for ${bookKey}: ${
+                    errorMessage(err)
+                  }`,
+                  { bookKey, code: "COVER_DOWNLOAD_FAILED" },
+                );
+              }
+            }
+          }
+          if (coverRelPath) {
+            if (bib) bib.coverFile = coverRelPath;
+            // Ensure records point to the final local volume cover path.
+            for (const record of result.records) {
+              record.volumeCover = coverRelPath;
+            }
+          }
+
+          const lineIndices = await writeJsonlAtomic(
+            dataRoot,
+            filePath,
+            result.records,
+          );
+          const fileBytes = await Deno.readFile(filePath);
+          const sha256 = await sha256Hex(fileBytes);
+          const baseMergeRev = existingSidecar &&
+              existingSidecar.format === "jsonl"
+            ? existingSidecar.mergeRev
+            : 0;
+          const sidecar: WenkuVolumeSidecarMeta = {
+            schemaVersion: 1,
+            volumeId: vol.volumeId,
+            volumeKey,
+            file: `${safeSeg}.jsonl`,
+            format: "jsonl",
+            sourceFormat: "epub",
+            title: volTitle,
+            titleZh: volTitleZh,
+            coverFile: coverRelPath,
+            chapterCount: result.records.length,
+            planAVersion: 1,
+            mergeRev: baseMergeRev + 1,
+            sourceCounts: {
+              total: vol.total,
+              gpt: vol.gpt,
+              sakura: vol.sakura,
+            },
+            includedLangs: result.includedLangs,
+            fileSize: fileBytes.byteLength,
+            sha256,
+            builtAt: this.nowIso(),
+            toc: result.toc,
+          };
+
+          const assetsPrefix = `volumes/${safeSeg}.assets/`;
+          for (const [assetRel, bytes] of result.assets) {
+            const normalized = assetRel.replace(/\\/g, "/");
+            const parts = normalized.split("/");
+            if (
+              !normalized.startsWith(assetsPrefix) ||
+              normalized.includes("\0") ||
+              parts.some((part) =>
+                part.length === 0 || part === "." || part === ".."
+              )
+            ) {
+              continue;
+            }
+            const assetAbs = join(bookDir, ...parts);
+            await atomicWriteBytes(dataRoot, assetAbs, bytes);
+          }
+
+          await this.store.writeWenkuVolumeSidecar(wenkuId, sidecar);
+          await this.trackFile(bookKey, sidecarPath, "wenku_volume_meta");
+          this.libraryDb.upsertWenkuVolumeSidecar(
+            bookKey,
+            sidecar,
+            toRelPath(dataRoot, filePath),
+            volTitle,
+            volTitleZh,
+            coverRelPath,
+            i,
+            bookRevision,
+          );
+          this.libraryDb.upsertJsonlSections(
+            bookKey,
+            volumeKey,
+            lineIndices,
+            bookRevision,
+          );
+          await this.trackFile(bookKey, filePath, "wenku_volume_jsonl");
+          if (coverRelPath) {
+            await this.trackFile(
+              bookKey,
+              join(bookDir, coverRelPath),
+              "wenku_volume_cover",
+            );
+          }
+        } else {
+          let coverRelPath: string | null = bib?.coverFile ??
+            existingSidecar?.coverFile ?? null;
+          if (coverRelPath) {
+            const exists = coverRelPath.startsWith("volumes/") &&
+              await this.fileExists(join(bookDir, coverRelPath));
+            if (!exists) coverRelPath = null;
+          }
+          if (!coverRelPath) {
+            const remoteBib = remoteBibs[i] ?? null;
+            const bibCoverUrl = nonEmptyString(remoteBib?.coverHires) ??
+              nonEmptyString(remoteBib?.cover);
+            if (bibCoverUrl) {
+              try {
+                const download = await this.guarded(job, signal, () =>
+                  this.client.downloadCover(bibCoverUrl, signal)
+                );
+                const ext = this.coverExtension(
+                  download.contentType,
+                  bibCoverUrl,
+                ).replace(/^\.+/, "") || "jpg";
+                const coverAbs = wenkuVolumeCoverPath(
+                  dataRoot,
+                  wenkuId,
+                  volumeKey,
+                  ext,
+                );
+                await atomicWriteBytes(dataRoot, coverAbs, download.bytes);
+                await this.trackFile(bookKey, coverAbs, "wenku_volume_cover");
+                coverRelPath = `volumes/${safeSeg}.cover.${ext}`;
+              } catch (err) {
+                if (isAbortError(err) || signal.aborted) throw err;
+                this.appendLog(
+                  job,
+                  "warn",
+                  `Failed to download volume cover ${i} for ${bookKey}: ${
+                    errorMessage(err)
+                  }`,
+                  { bookKey, code: "COVER_DOWNLOAD_FAILED" },
+                );
+              }
+            }
+          }
+          if (coverRelPath && bib) bib.coverFile = coverRelPath;
+
+          const gptText = gptBytes ? decoder.decode(gptBytes) : null;
+          const sakuraText = sakuraBytes ? decoder.decode(sakuraBytes) : null;
+          const records = mergeWenkuPlanATxt({
+            totalChunks: vol.total,
+            gptText,
+            sakuraText,
+            existingRecords,
+            gptTranslatedChunks: gptMap,
+            sakuraTranslatedChunks: sakuraMap,
+            volumeKey,
+            volumeTitle: volTitle,
+            volumeTitleZh: volTitleZh,
+            volumeCover: coverRelPath,
+            nowIso: this.nowIso(),
+          });
+          const lineIndices = await writeJsonlAtomic(
+            dataRoot,
+            filePath,
+            records,
+          );
+          const fileBytes = await Deno.readFile(filePath);
+          const sha256 = await sha256Hex(fileBytes);
+          const baseMergeRev = existingSidecar &&
+              existingSidecar.format === "jsonl"
+            ? existingSidecar.mergeRev
+            : 0;
+          const includedLangs: LangKey[] = ["jp"];
+          if (vol.gpt > 0) includedLangs.push("gpt");
+          if (vol.sakura > 0) includedLangs.push("sakura");
+          const sidecar: WenkuVolumeSidecarMeta = {
+            schemaVersion: 1,
+            volumeId: vol.volumeId,
+            volumeKey,
+            file: `${safeSeg}.jsonl`,
+            format: "jsonl",
+            sourceFormat: "txt",
+            title: volTitle,
+            titleZh: volTitleZh,
+            coverFile: coverRelPath,
+            chapterCount: records.length,
+            planAVersion: 1,
+            mergeRev: baseMergeRev + 1,
+            sourceCounts: {
+              total: vol.total,
+              gpt: vol.gpt,
+              sakura: vol.sakura,
+            },
+            includedLangs,
+            fileSize: fileBytes.byteLength,
+            sha256,
+            builtAt: this.nowIso(),
+            toc: records.map((record) => ({
+              href: `ch:${record.chapterId}`,
+              title: record.titleZh || record.titleJp || record.chapterId,
+            })),
+          };
+          await this.store.writeWenkuVolumeSidecar(wenkuId, sidecar);
+          await this.trackFile(bookKey, sidecarPath, "wenku_volume_meta");
+          this.libraryDb.upsertWenkuVolumeSidecar(
+            bookKey,
+            sidecar,
+            toRelPath(dataRoot, filePath),
+            volTitle,
+            volTitleZh,
+            coverRelPath,
+            i,
+            bookRevision,
+          );
+          this.libraryDb.upsertJsonlSections(
+            bookKey,
+            volumeKey,
+            lineIndices,
+            bookRevision,
+          );
+          await this.trackFile(bookKey, filePath, "wenku_volume_jsonl");
+          if (coverRelPath) {
+            await this.trackFile(
+              bookKey,
+              join(bookDir, coverRelPath),
+              "wenku_volume_cover",
+            );
+          }
+        }
+
+        // Remove any stale legacy `<volKey>.epub` file on disk.
+        try {
+          await Deno.remove(legacyEpubPath);
+          this.libraryDb.deleteTrackedFile(
+            toRelPath(dataRoot, legacyEpubPath),
+          );
+        } catch (err) {
+          if (
+            !(err instanceof Deno.errors.NotFound) &&
+            !(err instanceof Deno.errors.NotADirectory)
+          ) {
+            this.appendLog(
+              job,
+              "warn",
+              `Failed to remove legacy EPUB for ${bookKey} volume ${volumeKey}: ${
+                errorMessage(err)
+              }`,
+              { bookKey, code: "LEGACY_EPUB_REMOVE_FAILED" },
+            );
+          }
+        }
+
         remoteVolumes.push({
           volumeId: vol.volumeId,
           volumeKey,
@@ -2264,285 +3656,50 @@ export class SyncEngine {
           format,
           status: "ready",
         });
-        continue;
-      }
-
-      let gptBytes: Uint8Array | null = null;
-      let sakuraBytes: Uint8Array | null = null;
-      const totalVols = volumeJp.length;
-
-      if (needGpt) {
+        volumesUpdated += 1;
         this.updateBookProgress(job, {
           bookKey,
           title: bookTitle,
-          stage: "downloading_gpt",
-          completedUnits: i,
+          stage: "merging_volume",
+          completedUnits: i + 1,
           totalUnits: totalVols,
         });
-        gptBytes = await this.guarded(job, signal, () =>
-          this.client.downloadWenkuVolumeStream(
-            wenkuId,
-            vol.volumeId,
-            "gpt",
-            signal,
-          )
-        );
-      }
-      if (needSakura) {
-        this.updateBookProgress(job, {
-          bookKey,
-          title: bookTitle,
-          stage: "downloading_sakura",
-          completedUnits: i,
-          totalUnits: totalVols,
-        });
-        sakuraBytes = await this.guarded(job, signal, () =>
-          this.client.downloadWenkuVolumeStream(
-            wenkuId,
-            vol.volumeId,
-            "sakura",
-            signal,
-          )
-        );
-      }
-
-      if (needGpt && !gptOutlineAttempted) {
-        gptOutlineAttempted = true;
-        gptOutline = await this.fetchWenkuOutlineBestEffort(
-          job,
-          signal,
-          wenkuId,
-          vol.volumeId,
-          "gpt",
-          bookKey,
-        );
-      }
-      if (needSakura && !sakuraOutlineAttempted) {
-        sakuraOutlineAttempted = true;
-        sakuraOutline = await this.fetchWenkuOutlineBestEffort(
-          job,
-          signal,
-          wenkuId,
-          vol.volumeId,
-          "sakura",
-          bookKey,
-        );
-      }
-
-      const gptMap = buildWenkuOutlineGlossaryMap(gptOutline);
-      const sakuraMap = buildWenkuOutlineGlossaryMap(sakuraOutline);
-      this.updateBookProgress(job, {
-        bookKey,
-        title: bookTitle,
-        stage: "merging_volume",
-        completedUnits: i,
-        totalUnits: totalVols,
-      });
-
-      if (format === "epub") {
-        const existingMergedEpub = mode !== "force_full" && volumeExists
-          ? await this.readFileIfExists(filePath)
-          : null;
-        const baseInput = {
-          novelId: wenkuId,
-          volumeId: vol.volumeId,
-          existingPlanAEpubBytes: existingMergedEpub,
-          gptEpubBytes: gptBytes,
-          sakuraEpubBytes: sakuraBytes,
-          counts: { total: vol.total, gpt: vol.gpt, sakura: vol.sakura },
-          gptTranslatedChapters: gptMap,
-          sakuraTranslatedChapters: sakuraMap,
-        };
-        let merged: MergeWenkuEpubResult;
-        try {
-          merged = mergeWenkuPlanAEpub(baseInput);
-        } catch (err) {
-          if (!(err instanceof EpubMergeAlignmentError)) throw err;
-          const message =
-            `Merge alignment error for ${bookKey} volume ${vol.volumeId}; retrying`;
-          this.appendLog(job, "warn", message, {
-            bookKey,
-            code: "MERGE_ALIGNMENT_RETRY",
-          });
-          this.emitItemWarning(job, bookKey, "MERGE_ALIGNMENT_RETRY", message);
-          if (vol.gpt > 0 && !gptBytes) {
-            gptBytes = await this.guarded(job, signal, () =>
-              this.client.downloadWenkuVolumeStream(
-                wenkuId,
-                vol.volumeId,
-                "gpt",
-                signal,
-              )
-            );
-            if (!gptOutlineAttempted) {
-              gptOutlineAttempted = true;
-              gptOutline = await this.fetchWenkuOutlineBestEffort(
-                job,
-                signal,
-                wenkuId,
-                vol.volumeId,
-                "gpt",
-                bookKey,
-              );
-            }
-          }
-          if (vol.sakura > 0 && !sakuraBytes) {
-            sakuraBytes = await this.guarded(job, signal, () =>
-              this.client.downloadWenkuVolumeStream(
-                wenkuId,
-                vol.volumeId,
-                "sakura",
-                signal,
-              )
-            );
-            if (!sakuraOutlineAttempted) {
-              sakuraOutlineAttempted = true;
-              sakuraOutline = await this.fetchWenkuOutlineBestEffort(
-                job,
-                signal,
-                wenkuId,
-                vol.volumeId,
-                "sakura",
-                bookKey,
-              );
-            }
-          }
-          merged = mergeWenkuPlanAEpub({
-            ...baseInput,
-            existingPlanAEpubBytes: null,
-            gptEpubBytes: gptBytes,
-            sakuraEpubBytes: sakuraBytes,
-            gptTranslatedChapters: buildWenkuOutlineGlossaryMap(gptOutline),
-            sakuraTranslatedChapters: buildWenkuOutlineGlossaryMap(sakuraOutline),
-          });
+      } catch (err) {
+        if (isAbortError(err) || signal.aborted || job.cancelRequested) {
+          throw err;
         }
-
-        await atomicWriteBytes(dataRoot, filePath, merged.epubBytes);
-        const sha256 = await sha256Hex(merged.epubBytes);
-        const parsedEpub = validateAndParseEpub(merged.epubBytes);
-        const sidecar: WenkuVolumeSidecarMeta = {
-          schemaVersion: 1,
-          volumeId: vol.volumeId,
-          volumeKey,
-          file: `${volumeKey}.epub`,
-          format: "epub",
-          planAVersion: 1,
-          mergeRev: merged.manifest.mergeRev,
-          sourceCounts: {
-            total: vol.total,
-            gpt: vol.gpt,
-            sakura: vol.sakura,
-          },
-          includedLangs: merged.includedLangs,
-          fileSize: merged.epubBytes.byteLength,
-          sha256,
-          builtAt: this.nowIso(),
-          toc: parsedEpub.toc,
-        };
-        await this.store.writeWenkuVolumeSidecar(wenkuId, sidecar);
-        await this.trackFile(bookKey, sidecarPath, "wenku_volume_meta");
-        this.libraryDb.upsertWenkuVolumeSidecar(
-          bookKey,
-          sidecar,
-          toRelPath(dataRoot, filePath),
-          volTitle,
-          volTitleZh,
-          coverRel,
-          i,
-          bookRevision,
-        );
-        await this.trackFile(bookKey, filePath, "wenku_volume_epub");
-      } else {
-        let existingRecords: ChapterJsonlRecord[] = [];
-        if (mode !== "force_full" && volumeExists) {
-          try {
-            const entries = await readJsonlWithOffsets(filePath);
-            existingRecords = entries.map((entry) => entry.record);
-          } catch {
-            existingRecords = [];
-          }
+        const isAlignment = err instanceof EpubMergeAlignmentError;
+        const code = isAlignment
+          ? "MERGE_ALIGNMENT"
+          : (getErrorCode(err) ?? "WENKU_VOLUME_FAILED");
+        const message =
+          `Failed to sync Wenku volume ${vol.volumeId} of ${bookKey}: ${
+            errorMessage(err)
+          }`;
+        if (partialFailureCode === null) {
+          partialFailureCode = code;
+          partialFailureMessage = message;
         }
-        const gptText = gptBytes ? decoder.decode(gptBytes) : null;
-        const sakuraText = sakuraBytes ? decoder.decode(sakuraBytes) : null;
-        const records = mergeWenkuPlanATxt({
-          totalChunks: vol.total,
-          gptText,
-          sakuraText,
-          existingRecords,
-          gptTranslatedChunks: gptMap,
-          sakuraTranslatedChunks: sakuraMap,
-          nowIso: this.nowIso(),
+        this.appendLog(job, "warn", message, {
+          bookKey,
+          code: isAlignment ? "MERGE_ALIGNMENT_RETRY" : code,
         });
-        const lineIndices = await writeJsonlAtomic(dataRoot, filePath, records);
-        const fileBytes = await Deno.readFile(filePath);
-        const sha256 = await sha256Hex(fileBytes);
-        const baseMergeRev = existingSidecar &&
-            existingSidecar.format === "jsonl"
-          ? existingSidecar.mergeRev
-          : 0;
-        const includedLangs: LangKey[] = ["jp"];
-        if (vol.gpt > 0) includedLangs.push("gpt");
-        if (vol.sakura > 0) includedLangs.push("sakura");
-        const sidecar: WenkuVolumeSidecarMeta = {
-          schemaVersion: 1,
+        this.emitItemWarning(
+          job,
+          bookKey,
+          isAlignment ? "MERGE_ALIGNMENT_RETRY" : "BOOK_FETCH_ERROR",
+          message,
+        );
+        remoteVolumes.push({
           volumeId: vol.volumeId,
           volumeKey,
-          file: `${volumeKey}.jsonl`,
-          format: "jsonl",
-          planAVersion: 1,
-          mergeRev: baseMergeRev + 1,
-          sourceCounts: {
-            total: vol.total,
-            gpt: vol.gpt,
-            sakura: vol.sakura,
-          },
-          includedLangs,
-          fileSize: fileBytes.byteLength,
-          sha256,
-          builtAt: this.nowIso(),
-          toc: records.map((record) => ({
-            href: record.chapterId,
-            title: record.titleZh || record.titleJp || record.chapterId,
-          })),
-        };
-        await this.store.writeWenkuVolumeSidecar(wenkuId, sidecar);
-        await this.trackFile(bookKey, sidecarPath, "wenku_volume_meta");
-        this.libraryDb.upsertWenkuVolumeSidecar(
-          bookKey,
-          sidecar,
-          toRelPath(dataRoot, filePath),
-          volTitle,
-          volTitleZh,
-          coverRel,
-          i,
-          bookRevision,
-        );
-        this.libraryDb.upsertJsonlSections(
-          bookKey,
-          volumeKey,
-          lineIndices,
-          bookRevision,
-        );
-        await this.trackFile(bookKey, filePath, "wenku_volume_jsonl");
+          total: vol.total,
+          gpt: vol.gpt,
+          sakura: vol.sakura,
+          format,
+          status: "pending",
+        });
       }
-
-      remoteVolumes.push({
-        volumeId: vol.volumeId,
-        volumeKey,
-        total: vol.total,
-        gpt: vol.gpt,
-        sakura: vol.sakura,
-        format,
-        status: "ready",
-      });
-      volumesUpdated += 1;
-      this.updateBookProgress(job, {
-        bookKey,
-        title: bookTitle,
-        stage: "merging_volume",
-        completedUnits: i + 1,
-        totalUnits: totalVols,
-      });
     }
 
     this.throwIfAborted(signal);
@@ -2590,6 +3747,14 @@ export class SyncEngine {
       totalUnits: volumeJp.length,
     }, true);
 
+    if (partialFailureCode) {
+      return {
+        kind: "partial_failure",
+        code: partialFailureCode,
+        message: partialFailureMessage ??
+          `Partial volume failure for ${bookKey}`,
+      };
+    }
     return { kind: "success" };
   }
 }

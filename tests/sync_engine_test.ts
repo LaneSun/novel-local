@@ -3,7 +3,7 @@
 
 import assert from "node:assert/strict";
 import { join } from "@std/path";
-import { unzipSync, zipSync } from "fflate";
+import { zipSync } from "fflate";
 import type { ServerSseEvent } from "@shared/sse.ts";
 import type { SyncSettings } from "@shared/prefs.ts";
 import type { ReadingProgress, SyncRunRecord } from "@shared/models.ts";
@@ -33,10 +33,13 @@ import { SearchDb } from "../server/db/search_db.ts";
 import { readJsonlWithOffsets } from "../server/storage/jsonl.ts";
 import {
   progressPath,
+  syncStatusPath,
   webPackPath,
+  wenkuBookDir,
+  wenkuVolumeAssetsDir,
+  wenkuVolumeCoverPath,
   wenkuVolumeFilePath,
 } from "../server/storage/paths.ts";
-import { extractEpubSectionTexts } from "../server/import/epub_parser.ts";
 
 // ---------------------------------------------------------------------------
 // Helpers / mock Novelia client
@@ -46,6 +49,19 @@ type MaybeError<T> = T | Error;
 
 function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function waitUntil(
+  predicate: () => boolean | Promise<boolean>,
+  timeoutMs = 2000,
+  label = "condition",
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (await predicate()) return;
+    await delay(5);
+  }
+  throw new Error(`Timed out waiting for ${label}`);
 }
 
 function unwrapMock<T>(value: T | Error | undefined, label: string): T {
@@ -83,6 +99,20 @@ class MockNoveliaClient {
       novelId: string,
       signal?: AbortSignal,
     ) => Promise<RemoteWebNovelDto>)
+    | null = null;
+  getWebChapterHook:
+    | ((
+      providerId: string,
+      novelId: string,
+      chapterId: string,
+      signal?: AbortSignal,
+    ) => Promise<RemoteWebChapterDto>)
+    | null = null;
+  getWenkuNovelHook:
+    | ((
+      novelId: string,
+      signal?: AbortSignal,
+    ) => Promise<RemoteWenkuNovelDto>)
     | null = null;
 
   private record(method: string, args: unknown[]): void {
@@ -148,9 +178,12 @@ class MockNoveliaClient {
     providerId: string,
     novelId: string,
     chapterId: string,
-    _signal?: AbortSignal,
+    signal?: AbortSignal,
   ): Promise<RemoteWebChapterDto> {
     this.record("getWebChapter", [providerId, novelId, chapterId]);
+    if (this.getWebChapterHook) {
+      return await this.getWebChapterHook(providerId, novelId, chapterId, signal);
+    }
     return unwrapMock(
       this.webChapters.get(`${providerId}:${novelId}:${chapterId}`),
       `webChapter:${providerId}:${novelId}:${chapterId}`,
@@ -174,9 +207,12 @@ class MockNoveliaClient {
 
   async getWenkuNovel(
     novelId: string,
-    _signal?: AbortSignal,
+    signal?: AbortSignal,
   ): Promise<RemoteWenkuNovelDto> {
     this.record("getWenkuNovel", [novelId]);
+    if (this.getWenkuNovelHook) {
+      return await this.getWenkuNovelHook(novelId, signal);
+    }
     return unwrapMock(this.wenkuNovels.get(novelId), `wenkuNovel:${novelId}`);
   }
 
@@ -288,6 +324,7 @@ function makeEngine(
     auth: makeAuth(),
     client: client as unknown as SyncEngineOptions["client"],
     events: env.events,
+    retryBackoffBaseMs: 5,
     ...options,
   });
 }
@@ -487,13 +524,21 @@ interface EpubChapterFixture {
   title?: string;
   jp: string[];
   zh?: string[];
+  images?: Array<{ src: string; alt?: string }>;
 }
 
 function buildWenkuStreamEpub(options: {
   volumeId: string;
   chapters: EpubChapterFixture[];
+  cover?: { bytes: Uint8Array; filename?: string; mediaType?: string } | null;
+  images?: Record<string, Uint8Array>;
 }): Uint8Array {
   const chapters = options.chapters;
+  const coverFilename = options.cover?.filename ?? "cover.jpg";
+  const coverMediaType = options.cover?.mediaType ?? "image/jpeg";
+  const coverItem = options.cover
+    ? `<item id="cover-img" href="Images/${coverFilename}" media-type="${coverMediaType}" properties="cover-image"/>`
+    : "";
   const opf = `<?xml version="1.0" encoding="utf-8"?>
 <package xmlns="http://www.idpf.org/2007/opf" unique-identifier="bookid" version="3.0">
   <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
@@ -503,6 +548,7 @@ function buildWenkuStreamEpub(options: {
   </metadata>
   <manifest>
     <item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>
+    ${coverItem}
     ${
     chapters.map((chapter, index) =>
       `<item id="ch${index}" href="Text/${chapter.file}" media-type="application/xhtml+xml"/>`
@@ -538,6 +584,12 @@ ${navPoints}
     "OEBPS/content.opf": epubEncoder.encode(opf),
     "OEBPS/toc.ncx": epubEncoder.encode(ncx),
   };
+  if (options.cover) {
+    files[`OEBPS/Images/${coverFilename}`] = options.cover.bytes;
+  }
+  for (const [relPath, bytes] of Object.entries(options.images ?? {})) {
+    files[`OEBPS/${relPath.replace(/^\/+/, "")}`] = bytes;
+  }
 
   for (const chapter of chapters) {
     const bodyParts: string[] = [];
@@ -552,6 +604,13 @@ ${navPoints}
       for (const jp of chapter.jp) {
         bodyParts.push(`<p>${escapeXml(jp)}</p>`);
       }
+    }
+    for (const image of chapter.images ?? []) {
+      bodyParts.push(
+        `<p><img src="${escapeXml(image.src)}"${
+          image.alt ? ` alt="${escapeXml(image.alt)}"` : ""
+        }/></p>`,
+      );
     }
     const xhtml = `<?xml version="1.0" encoding="utf-8"?>
 <html xmlns="http://www.w3.org/1999/xhtml" xml:lang="ja" lang="ja">
@@ -602,7 +661,7 @@ Deno.test("sync engine: first ingestion hydrates favorite folders and lastReadCh
     const engine = makeEngine(env, client);
     await engine.initHistory();
 
-    const result = engine.trigger({ scope: "full", mode: "delta" });
+    const result = engine.trigger({ scope: "full", lane: "web", mode: "delta" });
     assert.equal(result.status, "started");
     await engine.waitForIdle();
 
@@ -659,7 +718,7 @@ Deno.test("sync engine: subsequent sync never overwrites user localFolders or lo
       remote: makeWebRemote({ lastReadChapterId: "c2" }),
     });
     const engine = makeEngine(env, client);
-    engine.trigger({ scope: "full", mode: "delta" });
+    engine.trigger({ scope: "full", lane: "web", mode: "delta" });
     await engine.waitForIdle();
 
     const meta = await env.store.readWebMeta("syosetu", "n1");
@@ -727,7 +786,7 @@ Deno.test("sync engine: subsequent sync never overwrites user localFolders or lo
       makeWebTranslateOutline([["c1", "g1"], ["c2", "g2"], ["c3", "g3"]]),
     );
     client.resetCalls();
-    engine.trigger({ scope: "full", mode: "delta" });
+    engine.trigger({ scope: "full", lane: "web", mode: "delta" });
     await engine.waitForIdle();
 
     const metaAfter = await env.store.readWebMeta("syosetu", "n1");
@@ -770,7 +829,7 @@ Deno.test("sync engine: full sync updates a local book after removal from remote
       folderTitle: "收藏夹",
     });
     const engine = makeEngine(env, client);
-    engine.trigger({ scope: "full", mode: "delta" });
+    engine.trigger({ scope: "full", lane: "web", mode: "delta" });
     await engine.waitForIdle();
 
     // Remove book from favorites entirely.
@@ -813,7 +872,7 @@ Deno.test("sync engine: full sync updates a local book after removal from remote
     );
     client.resetCalls();
 
-    engine.trigger({ scope: "full", mode: "delta" });
+    engine.trigger({ scope: "full", lane: "web", mode: "delta" });
     await engine.waitForIdle();
 
     assert.equal(client.countCalls("getWebNovel"), 1);
@@ -856,7 +915,7 @@ Deno.test("sync engine: autoSyncEnabled=false skips on full sync but explicit bo
       folderTitle: "收藏夹",
     });
     const engine = makeEngine(env, client);
-    engine.trigger({ scope: "full", mode: "delta" });
+    engine.trigger({ scope: "full", lane: "web", mode: "delta" });
     await engine.waitForIdle();
 
     const meta = await env.store.readWebMeta("syosetu", "n1");
@@ -889,7 +948,7 @@ Deno.test("sync engine: autoSyncEnabled=false skips on full sync but explicit bo
     );
     client.resetCalls();
 
-    engine.trigger({ scope: "full", mode: "delta" });
+    engine.trigger({ scope: "full", lane: "web", mode: "delta" });
     await engine.waitForIdle();
     assert.equal(client.countCalls("getWebNovel"), 0);
     assert.equal(client.countCalls("getWebChapter"), 0);
@@ -931,11 +990,11 @@ Deno.test("sync engine: web Tier-0 outline fast-skip makes zero getWebNovel call
     const client = new MockNoveliaClient();
     configureSimpleWebBook(client, { includeFavorite: true });
     const engine = makeEngine(env, client);
-    engine.trigger({ scope: "full", mode: "delta" });
+    engine.trigger({ scope: "full", lane: "web", mode: "delta" });
     await engine.waitForIdle();
 
     client.resetCalls();
-    engine.trigger({ scope: "full", mode: "delta" });
+    engine.trigger({ scope: "full", lane: "web", mode: "delta" });
     await engine.waitForIdle();
 
     assert.equal(client.countCalls("getWebNovel"), 0);
@@ -958,7 +1017,7 @@ Deno.test("sync engine: web Tier-2 exact delta diff handles UUID retranslations 
     const client = new MockNoveliaClient();
     configureSimpleWebBook(client, { includeFavorite: true });
     const engine = makeEngine(env, client);
-    engine.trigger({ scope: "full", mode: "delta" });
+    engine.trigger({ scope: "full", lane: "web", mode: "delta" });
     await engine.waitForIdle();
 
     // Retranslate c1 GPT (glossary UUID changes); counts and TOC unchanged.
@@ -980,7 +1039,7 @@ Deno.test("sync engine: web Tier-2 exact delta diff handles UUID retranslations 
     });
     client.resetCalls();
 
-    engine.trigger({ scope: "full", mode: "delta" });
+    engine.trigger({ scope: "full", lane: "web", mode: "delta" });
     await engine.waitForIdle();
     assert.equal(client.countCalls("getWebChapter"), 1);
     assert.equal(
@@ -1018,7 +1077,7 @@ Deno.test("sync engine: web Tier-2 exact delta diff handles UUID retranslations 
     });
     client.resetCalls();
 
-    engine.trigger({ scope: "full", mode: "delta" });
+    engine.trigger({ scope: "full", lane: "web", mode: "delta" });
     await engine.waitForIdle();
     assert.equal(client.countCalls("getWebChapter"), 1);
     assert.equal(
@@ -1058,7 +1117,7 @@ Deno.test("sync engine: web frontier fallback drives deficit scan when translate
     const engine = makeEngine(env, client);
 
     client.resetCalls();
-    engine.trigger({ scope: "full", mode: "delta" });
+    engine.trigger({ scope: "full", lane: "web", mode: "delta" });
     await engine.waitForIdle();
     assert.equal(client.countCalls("getWebTranslateOutline"), 2);
     assert.equal(client.countCalls("getWebChapter"), 2);
@@ -1083,7 +1142,7 @@ Deno.test("sync engine: web frontier fallback drives deficit scan when translate
     });
     client.resetCalls();
 
-    engine.trigger({ scope: "full", mode: "delta" });
+    engine.trigger({ scope: "full", lane: "web", mode: "delta" });
     await engine.waitForIdle();
 
     assert.equal(client.countCalls("getWebTranslateOutline"), 2);
@@ -1278,7 +1337,7 @@ Deno.test("sync engine: Wenku 0/0 skip, partial lossless EPUB re-merge, and chec
     });
 
     const engine = makeEngine(env, client);
-    engine.trigger({ scope: "full", mode: "delta" });
+    engine.trigger({ scope: "full", lane: "wenku", mode: "delta" });
     await engine.waitForIdle();
 
     let downloads = client.callsOf("downloadWenkuVolumeStream");
@@ -1308,17 +1367,39 @@ Deno.test("sync engine: Wenku 0/0 skip, partial lossless EPUB re-merge, and chec
       env.dataRoot,
       "wenku1",
       "vol1",
-      "epub",
+      "jsonl",
     );
     assert.equal((await Deno.stat(vol1Path)).isFile, true);
+    const legacyEpubPath = wenkuVolumeFilePath(
+      env.dataRoot,
+      "wenku1",
+      "vol1",
+      "epub",
+    );
+    await assert.rejects(() => Deno.stat(legacyEpubPath));
     let sidecar = await env.store.readWenkuVolumeSidecar("wenku1", "vol1");
     assert.ok(sidecar);
+    assert.equal(sidecar.format, "jsonl");
+    assert.equal(sidecar.sourceFormat, "epub");
+    assert.equal(sidecar.file, "vol1.jsonl");
+    assert.equal(sidecar.chapterCount, 2);
     assert.equal(sidecar.mergeRev, 1);
     assert.deepEqual(sidecar.includedLangs, ["jp", "sakura"]);
     let dbVol = env.libraryDb.getWenkuVolume("wenku:wenku1", "vol1");
     assert.equal(dbVol?.mergeRev, 1);
     assert.equal(dbVol?.sakuraCount, 1);
     assert.equal(dbVol?.gptCount, 0);
+
+    let entries = await readJsonlWithOffsets(vol1Path);
+    assert.equal(entries.length, 2);
+    let ch1Record = entries[0].record;
+    assert.equal(ch1Record.chapterId, "OEBPS.Text.ch1.xhtml");
+    assert.equal(ch1Record.volumeKey, "vol1");
+    assert.equal(ch1Record.volumeTitle, "第一卷");
+    assert.equal(ch1Record.volumeTitleZh, "第一卷");
+    assert.deepEqual(ch1Record.paragraphs, ["JP1"]);
+    assert.equal(ch1Record.gptParagraphs, null);
+    assert.deepEqual(ch1Record.sakuraParagraphs, ["Sakura1"]);
 
     // Second sync: GPT is added. Only GPT should download; lossless re-merge.
     const remote2 = makeWenkuRemote({
@@ -1330,7 +1411,7 @@ Deno.test("sync engine: Wenku 0/0 skip, partial lossless EPUB re-merge, and chec
     });
     client.wenkuNovels.set("wenku1", remote2);
     client.resetCalls();
-    engine.trigger({ scope: "full", mode: "delta" });
+    engine.trigger({ scope: "full", lane: "wenku", mode: "delta" });
     await engine.waitForIdle();
 
     downloads = client.callsOf("downloadWenkuVolumeStream");
@@ -1348,28 +1429,21 @@ Deno.test("sync engine: Wenku 0/0 skip, partial lossless EPUB re-merge, and chec
     assert.equal(dbVol?.gptCount, 1);
     assert.equal(dbVol?.sakuraCount, 1);
 
-    const mergedBytes = await Deno.readFile(vol1Path);
-    const sections = extractEpubSectionTexts(mergedBytes);
-    const ch1 = sections[0];
-    assert.ok(ch1);
-    assert.ok(ch1.gptParagraphs.some((p) => p.includes("GPT1")));
-    assert.ok(ch1.sakuraParagraphs.some((p) => p.includes("Sakura1")));
-    const zip = unzipSync(mergedBytes);
-    const manifest = JSON.parse(
-      new TextDecoder().decode(zip["META-INF/novelia-merge.json"]),
-    );
-    const ch1Manifest = Object.values(manifest.chapters).find(
-      (value: any) => value.chapterId === "OEBPS.Text.ch1.xhtml",
-    ) as any;
-    assert.equal(ch1Manifest?.gptGlossaryId, "g-1");
-    assert.equal(ch1Manifest?.sakuraGlossaryId, "s-1");
+    entries = await readJsonlWithOffsets(vol1Path);
+    ch1Record = entries[0].record;
+    assert.deepEqual(ch1Record.gptParagraphs, ["GPT1"]);
+    assert.deepEqual(ch1Record.sakuraParagraphs, ["Sakura1"]);
+    assert.equal(ch1Record.gptGlossaryUuid, "g-1");
+    assert.equal(ch1Record.sakuraGlossaryUuid, "s-1");
+    assert.equal(entries[1].record.gptParagraphs, null);
+    assert.equal(entries[1].record.sakuraParagraphs, null);
 
     // Third sync with check_retranslations: only GPT glossary changes.
     client.wenkuGptOutlines.set("wenku1:vol1.epub:gpt", {
       toc: [{ chapterId: "OEBPS/Text/ch1.xhtml", glossaryId: "g-2" }],
     });
     client.resetCalls();
-    engine.trigger({ scope: "full", mode: "check_retranslations" });
+    engine.trigger({ scope: "full", lane: "wenku", mode: "check_retranslations" });
     await engine.waitForIdle();
 
     downloads = client.callsOf("downloadWenkuVolumeStream");
@@ -1378,16 +1452,12 @@ Deno.test("sync engine: Wenku 0/0 skip, partial lossless EPUB re-merge, and chec
     sidecar = await env.store.readWenkuVolumeSidecar("wenku1", "vol1");
     assert.ok(sidecar);
     assert.equal(sidecar.mergeRev, 3);
-    const afterBytes = await Deno.readFile(vol1Path);
-    const afterManifest = JSON.parse(
-      new TextDecoder().decode(
-        unzipSync(afterBytes)["META-INF/novelia-merge.json"],
-      ),
-    );
-    const afterCh1 = Object.values(afterManifest.chapters).find(
-      (value: any) => value.chapterId === "OEBPS.Text.ch1.xhtml",
-    ) as any;
-    assert.equal(afterCh1?.gptGlossaryId, "g-2");
+    entries = await readJsonlWithOffsets(vol1Path);
+    const afterCh1 = entries[0].record;
+    assert.equal(afterCh1.gptGlossaryUuid, "g-2");
+    assert.equal(afterCh1.sakuraGlossaryUuid, "s-1");
+    assert.deepEqual(afterCh1.gptParagraphs, ["GPT1"]);
+    assert.deepEqual(afterCh1.sakuraParagraphs, ["Sakura1"]);
   } finally {
     await env.cleanup();
   }
@@ -1504,9 +1574,17 @@ Deno.test("sync engine: NSFW_AGE_RESTRICTED warns without tripping circuit break
     await engine.waitForIdle();
 
     const snapshot = engine.getSnapshot();
-    assert.equal(snapshot.history.length, 1);
-    assert.equal(snapshot.history[0].status, "completed");
-    assert.equal(snapshot.history[0].warningsCount, 7);
+    assert.equal(snapshot.history.length, 2);
+    const webRecord = snapshot.history.find((record) => record.lane === "web");
+    const wenkuRecord = snapshot.history.find((record) =>
+      record.lane === "wenku"
+    );
+    assert.ok(webRecord);
+    assert.ok(wenkuRecord);
+    assert.equal(webRecord.status, "completed");
+    assert.equal(wenkuRecord.status, "completed");
+    assert.equal(webRecord.warningsCount, 6);
+    assert.equal(wenkuRecord.warningsCount, 1);
     const warnings = env.sseEvents.filter(
       (event) =>
         event.type === "sync.item_warning" &&
@@ -1544,7 +1622,7 @@ Deno.test("sync engine: 5 consecutive book 5xx errors trip the circuit breaker",
     client.favoredWebByFolder.set("fav-web", outlines);
 
     const engine = makeEngine(env, client);
-    engine.trigger({ scope: "full", mode: "delta" });
+    engine.trigger({ scope: "full", lane: "web", mode: "delta" });
     await engine.waitForIdle();
 
     const snapshot = engine.getSnapshot();
@@ -1599,7 +1677,11 @@ Deno.test("sync engine: deduplicated FIFO queue, coalescing, and pause/resume ga
     };
 
     const engine = makeEngine(env, client);
-    const first = engine.trigger({ scope: "full", mode: "delta" });
+    const first = engine.trigger({
+      scope: "full",
+      lane: "web",
+      mode: "delta",
+    });
     assert.equal(first.status, "started");
     await started;
 
@@ -1609,17 +1691,22 @@ Deno.test("sync engine: deduplicated FIFO queue, coalescing, and pause/resume ga
     assert.ok(env.sseEvents.some((e) => e.type === "sync.job_paused"));
 
     const scheduled = engine.trigger(
-      { scope: "full", mode: "delta" },
+      { scope: "full", lane: "web", mode: "delta" },
       "scheduled",
     );
     assert.equal(scheduled.status, "coalesced");
     assert.equal(scheduled.jobId, first.jobId);
-    const manualAgain = engine.trigger({ scope: "full", mode: "delta" });
+    const manualAgain = engine.trigger({
+      scope: "full",
+      lane: "web",
+      mode: "delta",
+    });
     assert.equal(manualAgain.status, "coalesced");
     assert.equal(manualAgain.jobId, first.jobId);
 
     const queuedFolder = engine.trigger({
       scope: "folder",
+      lane: "web",
       folderId: "folder-missing",
       mode: "delta",
     });
@@ -1628,6 +1715,7 @@ Deno.test("sync engine: deduplicated FIFO queue, coalescing, and pause/resume ga
 
     const upgraded = engine.trigger({
       scope: "folder",
+      lane: "web",
       folderId: "folder-missing",
       mode: "check_retranslations",
     });
@@ -1635,6 +1723,7 @@ Deno.test("sync engine: deduplicated FIFO queue, coalescing, and pause/resume ga
     assert.equal(upgraded.jobId, queuedFolder.jobId);
     const coalescedAgain = engine.trigger({
       scope: "folder",
+      lane: "web",
       folderId: "folder-missing",
       mode: "delta",
     });
@@ -2039,7 +2128,7 @@ Deno.test("sync engine: frontier fallback does not double-decrement gptDeficit o
       },
     });
     const engine = makeEngine(env, client);
-    engine.trigger({ scope: "full", mode: "delta" });
+    engine.trigger({ scope: "full", lane: "web", mode: "delta" });
     await engine.waitForIdle();
 
     // Now c1 gains Sakura (already had GPT), while c2 gains GPT.
@@ -2067,7 +2156,7 @@ Deno.test("sync engine: frontier fallback does not double-decrement gptDeficit o
     });
     client.resetCalls();
 
-    engine.trigger({ scope: "full", mode: "delta" });
+    engine.trigger({ scope: "full", lane: "web", mode: "delta" });
     await engine.waitForIdle();
 
     const blobs = env.libraryDb.getWebChapterBlobs("web:syosetu:n1");
@@ -2097,13 +2186,825 @@ Deno.test("sync engine: 404 NOT_FOUND books warn without tripping circuit breake
     client.favoredWebByFolder.set("fav-web", outlines);
 
     const engine = makeEngine(env, client);
-    engine.trigger({ scope: "full", mode: "delta" });
+    engine.trigger({ scope: "full", lane: "web", mode: "delta" });
     await engine.waitForIdle();
 
     const snap = engine.getSnapshot();
     assert.equal(snap.history[0].status, "completed");
     assert.equal(snap.history[0].booksChecked, 6);
     assert.equal(snap.history[0].warningsCount, 6);
+  } finally {
+    await env.cleanup();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 9: Parallel dual-lane runtime + lane-scoped controls
+// ---------------------------------------------------------------------------
+
+Deno.test("sync engine: Web and Wenku lanes run in parallel with independent pause/resume/cancel", async () => {
+  const env = await setupEnv();
+  try {
+    const client = new MockNoveliaClient();
+    configureSimpleWebBook(client, {
+      folderId: "fav-web",
+      folderTitle: "收藏夹",
+      remote: makeWebRemote({ toc: [], jp: 0, gpt: 0, sakura: 0 }),
+      outline: makeWebOutline("syosetu", "n1", {
+        total: 0,
+        jp: 0,
+        gpt: 0,
+        sakura: 0,
+        updateAt: 1000,
+      }),
+      gptOutline: { toc: [] },
+      sakuraOutline: { toc: [] },
+    });
+    client.favored = {
+      favoredWeb: [{ id: "fav-web", title: "收藏夹" }],
+      favoredWenku: [{ id: "fav-wk", title: "文库收藏" }],
+    };
+    client.favoredWenkuByFolder.set("fav-wk", [
+      { id: "wk1", title: "Wenku Title", titleZh: "文库标题", cover: "" },
+    ]);
+    client.wenkuNovels.set(
+      "wk1",
+      makeWenkuRemote({
+        volumeJp: [
+          { volumeId: "vol1.epub", total: 1, youdao: 0, gpt: 0, sakura: 0 },
+        ],
+      }),
+    );
+
+    let webStartedResolve!: () => void;
+    let releaseWeb!: () => void;
+    let wenkuStartedResolve!: () => void;
+    let releaseWenku!: () => void;
+    const webStarted = new Promise<void>((resolve) => {
+      webStartedResolve = resolve;
+    });
+    const webGate = new Promise<void>((resolve) => {
+      releaseWeb = resolve;
+    });
+    const wenkuStarted = new Promise<void>((resolve) => {
+      wenkuStartedResolve = resolve;
+    });
+    const wenkuGate = new Promise<void>((resolve) => {
+      releaseWenku = resolve;
+    });
+    client.getWebNovelHook = async () => {
+      webStartedResolve();
+      await webGate;
+      return makeWebRemote({ toc: [], jp: 0, gpt: 0, sakura: 0 });
+    };
+    client.getWenkuNovelHook = async () => {
+      wenkuStartedResolve();
+      await wenkuGate;
+      return makeWenkuRemote({
+        volumeJp: [
+          { volumeId: "vol1.epub", total: 1, youdao: 0, gpt: 0, sakura: 0 },
+        ],
+      });
+    };
+
+    const engine = makeEngine(env, client);
+    await engine.initHistory();
+    const res = engine.trigger({ scope: "full", mode: "delta" });
+    assert.equal(res.status, "started");
+    assert.equal(res.jobs?.length, 2);
+    assert.deepEqual(
+      res.jobs?.map((job) => job.lane).sort(),
+      ["web", "wenku"],
+    );
+    assert.ok(res.jobs?.every((job) => job.status === "started"));
+
+    await Promise.all([webStarted, wenkuStarted]);
+    let snap = engine.getSnapshot();
+    assert.equal(snap.lanes.web.activeJob?.status, "running");
+    assert.equal(snap.lanes.wenku.activeJob?.status, "running");
+    assert.equal(snap.activeJob?.lane, "web");
+    assert.equal(snap.lanes.web.activeJob?.lane, "web");
+    assert.equal(snap.lanes.wenku.activeJob?.lane, "wenku");
+
+    // Pausing the Web lane leaves the Wenku lane running independently.
+    assert.equal(engine.pause("web"), true);
+    assert.equal(engine.pause("web"), false);
+    assert.equal(engine.resume("wenku"), false);
+    snap = engine.getSnapshot();
+    assert.equal(snap.lanes.web.activeJob?.status, "paused");
+    assert.equal(snap.lanes.wenku.activeJob?.status, "running");
+
+    releaseWenku();
+    await waitUntil(() => {
+      const current = engine.getSnapshot();
+      return current.lanes.wenku.activeJob === null &&
+        current.history.some((record) =>
+          record.lane === "wenku" && record.status === "completed"
+        );
+    }, 2000, "wenku lane completes while web lane is paused");
+    snap = engine.getSnapshot();
+    assert.equal(snap.lanes.web.activeJob?.status, "paused");
+    assert.equal(snap.lanes.wenku.activeJob, null);
+    assert.equal(snap.history.some((record) => record.lane === "web"), false);
+
+    assert.equal(engine.resume("web"), true);
+    assert.equal(engine.resume("web"), false);
+    releaseWeb();
+    await engine.waitForIdle();
+    snap = engine.getSnapshot();
+    assert.equal(snap.lanes.web.activeJob, null);
+    assert.equal(snap.lanes.wenku.activeJob, null);
+    assert.equal(snap.history.length, 2);
+    assert.ok(snap.history.every((record) => record.status === "completed"));
+
+    const startedEvents = env.sseEvents.filter((event) =>
+      event.type === "sync.job_started"
+    );
+    assert.ok(startedEvents.length >= 2);
+    for (const event of startedEvents) {
+      if (event.type !== "sync.job_started") continue;
+      assert.ok(event.job.lane === "web" || event.job.lane === "wenku");
+      assert.equal(event.lane, event.job.lane);
+      assert.ok(event.lanes && event.lanes.web && event.lanes.wenku);
+      assert.ok(Array.isArray(event.queue));
+    }
+    const phaseEvents = env.sseEvents.filter((event) =>
+      event.type === "sync.phase_changed"
+    );
+    assert.ok(
+      phaseEvents.every((event) =>
+        event.type === "sync.phase_changed" &&
+        (event.lane === "web" || event.lane === "wenku")
+      ),
+    );
+
+    // Cancelling the Web lane leaves the Wenku lane running to completion.
+    let webStarted2Resolve!: () => void;
+    let wenkuStarted2Resolve!: () => void;
+    let releaseWenku2!: () => void;
+    const webStarted2 = new Promise<void>((resolve) => {
+      webStarted2Resolve = resolve;
+    });
+    const wenkuStarted2 = new Promise<void>((resolve) => {
+      wenkuStarted2Resolve = resolve;
+    });
+    const wenkuGate2 = new Promise<void>((resolve) => {
+      releaseWenku2 = resolve;
+    });
+    client.getWebNovelHook = async () => {
+      webStarted2Resolve();
+      return await new Promise<RemoteWebNovelDto>(() => {});
+    };
+    client.getWenkuNovelHook = async () => {
+      wenkuStarted2Resolve();
+      await wenkuGate2;
+      return makeWenkuRemote({
+        volumeJp: [
+          { volumeId: "vol1.epub", total: 1, youdao: 0, gpt: 0, sakura: 0 },
+        ],
+      });
+    };
+    const res2 = engine.trigger({ scope: "full", mode: "force_full" });
+    assert.equal(res2.status, "started");
+    await Promise.all([webStarted2, wenkuStarted2]);
+    assert.equal(engine.cancel("web"), true);
+    await waitUntil(() => {
+      const current = engine.getSnapshot();
+      return current.lanes.web.activeJob === null &&
+        current.history.some((record) =>
+          record.lane === "web" && record.status === "cancelled"
+        );
+    }, 1000, "web lane cancelled promptly");
+    assert.equal(engine.cancel("web"), false);
+    snap = engine.getSnapshot();
+    assert.equal(snap.lanes.wenku.activeJob?.status, "running");
+    releaseWenku2();
+    await engine.waitForIdle();
+    snap = engine.getSnapshot();
+    assert.ok(
+      snap.history.some((record) =>
+        record.lane === "web" && record.status === "cancelled"
+      ),
+    );
+    assert.ok(
+      snap.history.some((record) =>
+        record.lane === "wenku" && record.status === "completed"
+      ),
+    );
+  } finally {
+    await env.cleanup();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 10: 3x exponential-backoff Auto-Retry -> persistent Manual Retry Queue
+// ---------------------------------------------------------------------------
+
+Deno.test("sync engine: auto-retry recovers after two failures with increasing backoff", async () => {
+  const env = await setupEnv();
+  try {
+    const client = new MockNoveliaClient();
+    configureSimpleWebBook(client, { includeFavorite: false });
+    let calls = 0;
+    client.getWebNovelHook = async () => {
+      calls += 1;
+      if (calls <= 2) {
+        throw new NoveliaApiError("Upstream error 503", 503, "UPSTREAM_5XX");
+      }
+      return makeWebRemote();
+    };
+    const engine = makeEngine(env, client);
+    engine.trigger({
+      scope: "book",
+      bookKey: "web:syosetu:n1",
+      mode: "delta",
+    });
+    await engine.waitForIdle();
+
+    assert.equal(calls, 3);
+    assert.equal(client.countCalls("getWebNovel"), 3);
+    const snap = engine.getSnapshot();
+    assert.equal(snap.autoRetryQueue.length, 0);
+    assert.equal(snap.manualRetryQueue.length, 0);
+
+    const retryEvents = env.sseEvents.filter((event) =>
+      event.type === "sync.retry_updated"
+    ) as Array<Extract<ServerSseEvent, { type: "sync.retry_updated" }>>;
+    const queued = retryEvents
+      .map((event) => event.autoRetryQueue[0])
+      .filter((item) => !!item);
+    assert.ok(queued.length >= 2);
+    assert.equal(queued[0].attempt, 1);
+    assert.equal(queued[0].lane, "web");
+    assert.equal(queued[0].lastErrorCode, "UPSTREAM_5XX");
+    assert.equal(queued[1].attempt, 2);
+    assert.ok(
+      Date.parse(queued[1].nextRetryAt) >
+        Date.parse(queued[0].nextRetryAt),
+      "backoff retry timestamp must increase",
+    );
+    assert.ok(
+      snap.recentLogs.some((entry) =>
+        entry.level === "info" &&
+        entry.message ===
+          "Auto-retry succeeded for web:syosetu:n1 (attempt 2/3)"
+      ),
+    );
+    const raw = JSON.parse(await Deno.readTextFile(syncStatusPath(env.dataRoot)));
+    assert.deepEqual(raw.manualRetryQueue ?? [], []);
+  } finally {
+    await env.cleanup();
+  }
+});
+
+Deno.test("sync engine: exhausted auto-retries persist to manual queue and support retryManual/dismiss", async () => {
+  const env = await setupEnv();
+  try {
+    const client = new MockNoveliaClient();
+    configureSimpleWebBook(client, { includeFavorite: false });
+    let calls = 0;
+    let failRemaining = 4;
+    client.getWebNovelHook = async () => {
+      calls += 1;
+      if (failRemaining > 0) {
+        failRemaining -= 1;
+        throw new NoveliaApiError("Upstream error 503", 503, "UPSTREAM_5XX");
+      }
+      return makeWebRemote();
+    };
+    const engine = makeEngine(env, client);
+    engine.trigger({
+      scope: "book",
+      bookKey: "web:syosetu:n1",
+      mode: "delta",
+    });
+    await engine.waitForIdle();
+
+    assert.equal(calls, 4);
+    let snap = engine.getSnapshot();
+    assert.equal(snap.autoRetryQueue.length, 0);
+    assert.equal(snap.manualRetryQueue.length, 1);
+    const item = snap.manualRetryQueue[0];
+    assert.equal(item.bookKey, "web:syosetu:n1");
+    assert.equal(item.lane, "web");
+    assert.equal(item.mode, "delta");
+    assert.equal(item.lastErrorCode, "UPSTREAM_5XX");
+    assert.equal(item.lastErrorMessage, "Upstream error 503");
+    assert.ok(item.attempts >= 1);
+    assert.ok(item.firstFailedAt.length > 0);
+    assert.ok(item.lastFailedAt.length > 0);
+    assert.ok(
+      snap.recentLogs.some((entry) =>
+        entry.level === "warn" &&
+        entry.message ===
+          "Auto-retry exhausted (3/3) for web:syosetu:n1; moved to manual retry queue"
+      ),
+    );
+    const rawAfter = JSON.parse(
+      await Deno.readTextFile(syncStatusPath(env.dataRoot)),
+    );
+    assert.equal(rawAfter.manualRetryQueue.length, 1);
+    assert.equal(rawAfter.manualRetryQueue[0].bookKey, "web:syosetu:n1");
+
+    // Persisted manual queue survives a fresh engine initHistory().
+    const fresh = makeEngine(env, client);
+    await fresh.initHistory();
+    assert.equal(fresh.getSnapshot().manualRetryQueue.length, 1);
+    assert.equal(
+      fresh.getSnapshot().manualRetryQueue[0].bookKey,
+      "web:syosetu:n1",
+    );
+
+    const retry = fresh.retryManual({ bookKey: "web:syosetu:n1" });
+    assert.equal(retry.status, "started");
+    assert.ok(retry.jobId.length > 0);
+    assert.equal(retry.jobs?.length, 1);
+    assert.equal(retry.jobs?.[0].lane, "web");
+    assert.equal(retry.jobs?.[0].status, "started");
+    assert.equal(fresh.getSnapshot().manualRetryQueue.length, 0);
+    await fresh.waitForIdle();
+    assert.equal(calls, 5);
+    snap = fresh.getSnapshot();
+    assert.equal(snap.manualRetryQueue.length, 0);
+    assert.equal(snap.autoRetryQueue.length, 0);
+    assert.ok(
+      snap.history.some((record) =>
+        record.lane === "web" && record.status === "completed"
+      ),
+    );
+    const meta = await env.store.readWebMeta("syosetu", "n1");
+    assert.ok(meta);
+    assert.equal(meta.syncComplete, true);
+    await delay(20);
+    const rawCleared = JSON.parse(
+      await Deno.readTextFile(syncStatusPath(env.dataRoot)),
+    );
+    assert.equal((rawCleared.manualRetryQueue ?? []).length, 0);
+
+    const none = fresh.retryManual({ bookKey: "web:missing" });
+    assert.equal(none.status, "coalesced");
+    assert.equal(none.jobId, "");
+    assert.deepEqual(none.jobs, []);
+
+    // Fail again to exhaust, then dismiss the manual retry item.
+    failRemaining = 4;
+    fresh.trigger({
+      scope: "book",
+      bookKey: "web:syosetu:n1",
+      mode: "delta",
+    });
+    await fresh.waitForIdle();
+    assert.equal(calls, 9);
+    assert.equal(fresh.getSnapshot().manualRetryQueue.length, 1);
+    const dismissed = await fresh.dismissManualRetry({ lane: "web" });
+    assert.equal(dismissed.removed, 1);
+    assert.equal(fresh.getSnapshot().manualRetryQueue.length, 0);
+    const rawDismissed = JSON.parse(
+      await Deno.readTextFile(syncStatusPath(env.dataRoot)),
+    );
+    assert.equal((rawDismissed.manualRetryQueue ?? []).length, 0);
+    const fresh2 = makeEngine(env, client);
+    await fresh2.initHistory();
+    assert.equal(fresh2.getSnapshot().manualRetryQueue.length, 0);
+  } finally {
+    await env.cleanup();
+  }
+});
+
+Deno.test("sync engine: partial chapter 5xx enters auto-retry queue and recovers missing chapter", async () => {
+  const env = await setupEnv();
+  try {
+    const client = new MockNoveliaClient();
+    const remote = makeWebRemote({
+      toc: [
+        { titleJp: "一", chapterId: "c1", createAt: 1 },
+        { titleJp: "二", chapterId: "c2", createAt: 2 },
+        { titleJp: "三", chapterId: "c3", createAt: 3 },
+      ],
+      jp: 3,
+      gpt: 3,
+      sakura: 0,
+      syncAt: 1000,
+    });
+    configureSimpleWebBook(client, {
+      remote,
+      outline: makeWebOutline("syosetu", "n1", {
+        total: 3,
+        jp: 3,
+        gpt: 3,
+        sakura: 0,
+        updateAt: 1000,
+      }),
+      gptOutline: null,
+      sakuraOutline: null,
+      chapters: {
+        c1: {
+          titleJp: "一",
+          paragraphs: ["JP1"],
+          gptParagraphs: ["GPT1"],
+        },
+        c2: {
+          titleJp: "二",
+          paragraphs: ["JP2"],
+          gptParagraphs: ["GPT2"],
+        },
+        c3: {
+          titleJp: "三",
+          paragraphs: ["JP3"],
+          gptParagraphs: ["GPT3"],
+        },
+      },
+      includeFavorite: false,
+    });
+    let c3Attempts = 0;
+    client.getWebChapterHook = async (
+      providerId: string,
+      novelId: string,
+      chapterId: string,
+    ) => {
+      if (chapterId === "c3") {
+        c3Attempts += 1;
+        if (c3Attempts === 1) {
+          throw new NoveliaApiError("Upstream error 503", 503, "UPSTREAM_5XX");
+        }
+      }
+      const chapter = client.webChapters.get(
+        `${providerId}:${novelId}:${chapterId}`,
+      );
+      if (chapter instanceof Error) throw chapter;
+      if (!chapter) {
+        throw new NoveliaApiError("Missing chapter", 404, "NOT_FOUND");
+      }
+      return chapter;
+    };
+
+    const engine = makeEngine(env, client, {
+      flushChapterBatchSize: 2,
+      flushIntervalMs: 999_999,
+      progressEmitIntervalMs: 0,
+    });
+    engine.trigger({
+      scope: "book",
+      bookKey: "web:syosetu:n1",
+      mode: "delta",
+    });
+    await engine.waitForIdle();
+
+    assert.equal(c3Attempts, 2);
+    const retryEvents = env.sseEvents.filter((event) =>
+      event.type === "sync.retry_updated"
+    ) as Array<Extract<ServerSseEvent, { type: "sync.retry_updated" }>>;
+    assert.ok(
+      retryEvents.some((event) =>
+        event.autoRetryQueue.some((item) =>
+          item.bookKey === "web:syosetu:n1" &&
+          item.lastErrorCode === "CHAPTER_UPSTREAM_5XX"
+        )
+      ),
+      "partial chapter failure must enter the auto-retry queue",
+    );
+    assert.ok(retryEvents.some((event) => event.autoRetryQueue.length === 0));
+    const snap = engine.getSnapshot();
+    assert.equal(snap.autoRetryQueue.length, 0);
+    assert.equal(snap.manualRetryQueue.length, 0);
+    assert.ok(
+      snap.recentLogs.some((entry) =>
+        entry.level === "info" &&
+        entry.message ===
+          "Auto-retry succeeded for web:syosetu:n1 (attempt 1/3)"
+      ),
+    );
+    const meta = await env.store.readWebMeta("syosetu", "n1");
+    assert.ok(meta);
+    assert.equal(meta.syncComplete, true);
+    assert.equal(meta.syncWatermark.total, 3);
+    const pack = await readJsonlWithOffsets(
+      webPackPath(env.dataRoot, "syosetu", "n1", 0),
+    );
+    assert.deepEqual(
+      pack.map((entry) => entry.record.chapterId),
+      ["c1", "c2", "c3"],
+    );
+    assert.ok(env.libraryDb.getWebChapterBlob("web:syosetu:n1", "c3"));
+  } finally {
+    await env.cleanup();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 11: Wenku EPUB -> canonical JSONL conversion, cover, assets, lossless merge
+// ---------------------------------------------------------------------------
+
+Deno.test("sync engine: Wenku EPUB converts to canonical JSONL with cover, assets, and lossless re-merge", async () => {
+  const env = await setupEnv();
+  try {
+    const client = new MockNoveliaClient();
+    const coverBytes = new Uint8Array([
+      0xff,
+      0xd8,
+      0xff,
+      0xe0,
+      1,
+      2,
+      3,
+      0xff,
+      0xd9,
+    ]);
+    const illustrationBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 9, 8, 7, 6]);
+    const sakuraEpub = buildWenkuStreamEpub({
+      volumeId: "vol1.epub",
+      cover: { bytes: coverBytes, filename: "cover.jpg", mediaType: "image/jpeg" },
+      images: { "Images/01.png": illustrationBytes },
+      chapters: [
+        {
+          file: "ch1.xhtml",
+          title: "第一章",
+          jp: ["JP1"],
+          zh: ["Sakura1"],
+          images: [{ src: "../Images/01.png", alt: "插图" }],
+        },
+        { file: "ch2.xhtml", title: "第二章", jp: ["JP2"] },
+      ],
+    });
+    const gptEpub = buildWenkuStreamEpub({
+      volumeId: "vol1.epub",
+      chapters: [
+        { file: "ch1.xhtml", title: "第一章", jp: ["JP1"], zh: ["GPT1"] },
+        { file: "ch2.xhtml", title: "第二章", jp: ["JP2"] },
+      ],
+    });
+
+    client.favored = {
+      favoredWeb: [],
+      favoredWenku: [{ id: "fav-wk", title: "文库" }],
+    };
+    client.favoredWenkuByFolder.set("fav-wk", [
+      { id: "wkcover", title: "插画卷", titleZh: "插画卷中文", cover: "" },
+    ]);
+    const remote1 = makeWenkuRemote({
+      volumes: [
+        {
+          asin: "B1",
+          title: "第一卷 插图",
+          titleZh: "第一卷 插图",
+          cover: "",
+        },
+      ],
+      volumeJp: [
+        { volumeId: "vol1.epub", total: 2, youdao: 0, gpt: 0, sakura: 1 },
+      ],
+    });
+    client.wenkuNovels.set("wkcover", remote1);
+    client.wenkuStreams.set("wkcover:vol1.epub:sakura", sakuraEpub);
+    client.wenkuStreams.set("wkcover:vol1.epub:gpt", gptEpub);
+    client.wenkuSakuraOutlines.set("wkcover:vol1.epub:sakura", {
+      toc: [{ chapterId: "OEBPS/Text/ch1.xhtml", glossaryId: "s-1" }],
+    });
+    client.wenkuGptOutlines.set("wkcover:vol1.epub:gpt", {
+      toc: [{ chapterId: "OEBPS/Text/ch1.xhtml", glossaryId: "g-1" }],
+    });
+
+    const engine = makeEngine(env, client);
+    const legacyAbs = wenkuVolumeFilePath(
+      env.dataRoot,
+      "wkcover",
+      "vol1",
+      "epub",
+    );
+    await Deno.mkdir(join(wenkuBookDir(env.dataRoot, "wkcover"), "volumes"), {
+      recursive: true,
+    });
+    await Deno.writeFile(legacyAbs, new Uint8Array([1, 2, 3]));
+
+    engine.trigger({
+      scope: "book",
+      bookKey: "wenku:wkcover",
+      mode: "delta",
+    });
+    await engine.waitForIdle();
+
+    assert.equal(client.countCalls("downloadWenkuVolumeStream"), 1);
+    assert.deepEqual(
+      client.callsOf("downloadWenkuVolumeStream")[0].args,
+      ["wkcover", "vol1.epub", "sakura"],
+    );
+    await assert.rejects(() => Deno.stat(legacyAbs));
+
+    const jsonlPath = wenkuVolumeFilePath(
+      env.dataRoot,
+      "wkcover",
+      "vol1",
+      "jsonl",
+    );
+    assert.equal((await Deno.stat(jsonlPath)).isFile, true);
+    const coverPath = wenkuVolumeCoverPath(
+      env.dataRoot,
+      "wkcover",
+      "vol1",
+      "jpg",
+    );
+    assert.equal((await Deno.stat(coverPath)).isFile, true);
+    assert.deepEqual(
+      Array.from(await Deno.readFile(coverPath)),
+      Array.from(coverBytes),
+    );
+    const assetPath = join(
+      wenkuVolumeAssetsDir(env.dataRoot, "wkcover", "vol1"),
+      "img-001.png",
+    );
+    assert.equal((await Deno.stat(assetPath)).isFile, true);
+    assert.deepEqual(
+      Array.from(await Deno.readFile(assetPath)),
+      Array.from(illustrationBytes),
+    );
+
+    let sidecar = await env.store.readWenkuVolumeSidecar("wkcover", "vol1");
+    assert.ok(sidecar);
+    assert.equal(sidecar.format, "jsonl");
+    assert.equal(sidecar.sourceFormat, "epub");
+    assert.equal(sidecar.file, "vol1.jsonl");
+    assert.equal(sidecar.title, "第一卷 插图");
+    assert.equal(sidecar.titleZh, "第一卷 插图");
+    assert.equal(sidecar.coverFile, "volumes/vol1.cover.jpg");
+    assert.equal(sidecar.chapterCount, 2);
+    assert.equal(sidecar.mergeRev, 1);
+    assert.deepEqual(sidecar.includedLangs, ["jp", "sakura"]);
+    assert.ok(sidecar.toc.length >= 2);
+
+    let entries = await readJsonlWithOffsets(jsonlPath);
+    assert.equal(entries.length, 2);
+    let rec1 = entries[0].record;
+    assert.equal(rec1.chapterId, "OEBPS.Text.ch1.xhtml");
+    assert.equal(rec1.volumeKey, "vol1");
+    assert.equal(rec1.volumeTitle, "第一卷 插图");
+    assert.equal(rec1.volumeTitleZh, "第一卷 插图");
+    assert.equal(rec1.volumeCover, "volumes/vol1.cover.jpg");
+    assert.deepEqual(rec1.paragraphs, ["JP1"]);
+    assert.equal(rec1.gptParagraphs, null);
+    assert.deepEqual(rec1.sakuraParagraphs, ["Sakura1"]);
+    assert.equal(rec1.sakuraGlossaryUuid, "s-1");
+    assert.deepEqual(rec1.images, [
+      {
+        afterParagraph: 0,
+        assetPath: "volumes/vol1.assets/img-001.png",
+        alt: "插图",
+      },
+    ]);
+
+    const dbVol = env.libraryDb.getWenkuVolume("wenku:wkcover", "vol1");
+    assert.equal(dbVol?.format, "jsonl");
+    assert.equal(dbVol?.status, "ready");
+    assert.equal(dbVol?.mergeRev, 1);
+    assert.equal(
+      env.libraryDb.getJsonlSections("wenku:wkcover", "vol1").length,
+      2,
+    );
+    const meta1 = await env.store.readWenkuMeta("wkcover");
+    assert.ok(meta1);
+    assert.equal(
+      meta1.remoteVolumes.find((volume) => volume.volumeKey === "vol1")?.format,
+      "jsonl",
+    );
+    assert.equal(meta1.bibVolumes[0]?.coverFile, "volumes/vol1.cover.jpg");
+
+    // Second sync: only GPT is added; existing Sakura, images, and cover must
+    // survive losslessly even though the GPT stream has no cover/illustrations.
+    const remote2 = makeWenkuRemote({
+      volumes: [
+        {
+          asin: "B1",
+          title: "第一卷 插图",
+          titleZh: "第一卷 插图",
+          cover: "",
+        },
+      ],
+      volumeJp: [
+        { volumeId: "vol1.epub", total: 2, youdao: 0, gpt: 1, sakura: 1 },
+      ],
+    });
+    client.wenkuNovels.set("wkcover", remote2);
+    client.resetCalls();
+    engine.trigger({
+      scope: "book",
+      bookKey: "wenku:wkcover",
+      mode: "delta",
+    });
+    await engine.waitForIdle();
+
+    assert.equal(client.countCalls("downloadWenkuVolumeStream"), 1);
+    assert.deepEqual(
+      client.callsOf("downloadWenkuVolumeStream")[0].args,
+      ["wkcover", "vol1.epub", "gpt"],
+    );
+    sidecar = await env.store.readWenkuVolumeSidecar("wkcover", "vol1");
+    assert.ok(sidecar);
+    assert.equal(sidecar.mergeRev, 2);
+    assert.equal(sidecar.coverFile, "volumes/vol1.cover.jpg");
+    assert.deepEqual(sidecar.includedLangs, ["jp", "gpt", "sakura"]);
+    assert.equal((await Deno.stat(assetPath)).isFile, true);
+    assert.deepEqual(
+      Array.from(await Deno.readFile(assetPath)),
+      Array.from(illustrationBytes),
+    );
+    assert.equal((await Deno.stat(coverPath)).isFile, true);
+    entries = await readJsonlWithOffsets(jsonlPath);
+    rec1 = entries[0].record;
+    assert.equal(rec1.volumeCover, "volumes/vol1.cover.jpg");
+    assert.deepEqual(rec1.images, [
+      {
+        afterParagraph: 0,
+        assetPath: "volumes/vol1.assets/img-001.png",
+        alt: "插图",
+      },
+    ]);
+    assert.deepEqual(rec1.gptParagraphs, ["GPT1"]);
+    assert.deepEqual(rec1.sakuraParagraphs, ["Sakura1"]);
+    assert.equal(rec1.gptGlossaryUuid, "g-1");
+    assert.equal(rec1.sakuraGlossaryUuid, "s-1");
+
+    // Bib cover URL fallback when the EPUB contains no embedded cover.
+    const client2 = new MockNoveliaClient();
+    const fallbackCover = new Uint8Array([
+      0xff,
+      0xd8,
+      0xff,
+      0xe1,
+      5,
+      6,
+      0xff,
+      0xd9,
+    ]);
+    client2.favored = {
+      favoredWeb: [],
+      favoredWenku: [{ id: "fav-wk", title: "文库" }],
+    };
+    client2.favoredWenkuByFolder.set("fav-wk", [
+      { id: "wkfallback", title: "Fallback", titleZh: "Fallback中文", cover: "" },
+    ]);
+    client2.wenkuNovels.set(
+      "wkfallback",
+      makeWenkuRemote({
+        volumes: [
+          {
+            asin: "B2",
+            title: "第二卷",
+            titleZh: "第二卷",
+            cover: "https://example.invalid/cover.png",
+            coverHires: "",
+          },
+        ],
+        volumeJp: [
+          { volumeId: "vol2.epub", total: 1, youdao: 0, gpt: 0, sakura: 1 },
+        ],
+      }),
+    );
+    client2.wenkuStreams.set(
+      "wkfallback:vol2.epub:sakura",
+      buildWenkuStreamEpub({
+        volumeId: "vol2.epub",
+        chapters: [
+          { file: "c1.xhtml", title: "第一章", jp: ["JP"], zh: ["ZH"] },
+        ],
+      }),
+    );
+    client2.covers.set("https://example.invalid/cover.png", {
+      bytes: fallbackCover,
+      contentType: "image/png",
+    });
+    const engine2 = makeEngine(env, client2);
+    engine2.trigger({
+      scope: "book",
+      bookKey: "wenku:wkfallback",
+      mode: "delta",
+    });
+    await engine2.waitForIdle();
+
+    const fallbackCoverPath = wenkuVolumeCoverPath(
+      env.dataRoot,
+      "wkfallback",
+      "vol2",
+      "png",
+    );
+    assert.equal((await Deno.stat(fallbackCoverPath)).isFile, true);
+    assert.deepEqual(
+      Array.from(await Deno.readFile(fallbackCoverPath)),
+      Array.from(fallbackCover),
+    );
+    assert.equal(client2.countCalls("downloadCover"), 1);
+    const fallbackSidecar = await env.store.readWenkuVolumeSidecar(
+      "wkfallback",
+      "vol2",
+    );
+    assert.ok(fallbackSidecar);
+    assert.equal(fallbackSidecar.coverFile, "volumes/vol2.cover.png");
+    const fallbackRecords = await readJsonlWithOffsets(
+      wenkuVolumeFilePath(env.dataRoot, "wkfallback", "vol2", "jsonl"),
+    );
+    assert.equal(fallbackRecords.length, 1);
+    assert.equal(
+      fallbackRecords[0].record.volumeCover,
+      "volumes/vol2.cover.png",
+    );
   } finally {
     await env.cleanup();
   }

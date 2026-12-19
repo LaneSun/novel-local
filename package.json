@@ -6,6 +6,7 @@
   "type": "module",
   "dependencies": {
     "@solidjs/router": "^0.15.4",
+    "lucide-solid": "^0.511.0",
     "solid-js": "^1.9.5"
   },
   "devDependencies": {

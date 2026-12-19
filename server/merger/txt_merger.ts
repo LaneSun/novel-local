@@ -21,6 +21,10 @@ export interface MergeWenkuTxtInput {
   existingRecords?: ChapterJsonlRecord[] | null;
   gptTranslatedChunks?: Map<string, string | null> | null;
   sakuraTranslatedChunks?: Map<string, string | null> | null;
+  volumeKey?: string | null;
+  volumeTitle?: string | null;
+  volumeTitleZh?: string | null;
+  volumeCover?: string | null;
   nowIso?: string;
 }
 
@@ -368,8 +372,29 @@ export function mergeWenkuPlanATxt(input: MergeWenkuTxtInput): ChapterJsonlRecor
     if (existing && existing.createAt !== undefined) {
       record.createAt = existing.createAt;
     }
-    if (existing && existing.volumeTitle !== undefined) {
-      record.volumeTitle = existing.volumeTitle;
+    const volumeKey = input.volumeKey !== undefined
+      ? (input.volumeKey ?? null)
+      : existing?.volumeKey;
+    if (volumeKey !== undefined) {
+      record.volumeKey = volumeKey;
+    }
+    const volumeTitle = input.volumeTitle !== undefined
+      ? (input.volumeTitle ?? null)
+      : existing?.volumeTitle;
+    if (volumeTitle !== undefined) {
+      record.volumeTitle = volumeTitle;
+    }
+    const volumeTitleZh = input.volumeTitleZh !== undefined
+      ? (input.volumeTitleZh ?? null)
+      : existing?.volumeTitleZh;
+    if (volumeTitleZh !== undefined) {
+      record.volumeTitleZh = volumeTitleZh;
+    }
+    const volumeCover = input.volumeCover !== undefined
+      ? (input.volumeCover ?? null)
+      : existing?.volumeCover;
+    if (volumeCover !== undefined) {
+      record.volumeCover = volumeCover;
     }
     if (existing && existing.lang !== undefined) {
       record.lang = existing.lang;

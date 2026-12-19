@@ -15,15 +15,23 @@ import type {
   LibraryListResponse,
   PrefsGetResponse,
   ReaderManifestDto,
+  SyncRetryDismissRequest,
+  SyncRetryRequest,
   SyncStateSnapshotDto,
+  SyncTriggerRequest,
+  SyncTriggerResponse,
   SystemInfoDto,
 } from "@shared/api.ts";
 import type {
   FolderDefinition,
   FontInfo,
   ReadingProgress,
+  SyncLane,
   WebNovelDiskMeta,
+  WenkuNovelDiskMeta,
+  WenkuVolumeSidecarMeta,
 } from "@shared/models.ts";
+import { parseBookKey } from "@shared/models.ts";
 import type { ChapterJsonlRecord } from "@shared/jsonl.ts";
 import { computePrimaryUtf8Bytes } from "@shared/jsonl.ts";
 import type { AppSettingsDiskState, SyncSettings } from "@shared/prefs.ts";
@@ -44,11 +52,16 @@ import { LibraryDb } from "../server/db/library_db.ts";
 import { SearchDb } from "../server/db/search_db.ts";
 import { LibraryRebuilder } from "../server/db/rebuilder.ts";
 import { SseEventHub } from "../server/sync/event_hub.ts";
-import { SyncEngine } from "../server/sync/engine.ts";
-import { SyncScheduler } from "../server/sync/scheduler.ts";
 import { LocalImportService } from "../server/import/importer.ts";
 import { writeJsonlAtomic } from "../server/storage/jsonl.ts";
-import { webPackPath } from "../server/storage/paths.ts";
+import { atomicWriteBytes, sha256Hex } from "../server/storage/fs_atomic.ts";
+import {
+  webBookDir,
+  webPackPath,
+  wenkuVolumeAssetsDir,
+  wenkuVolumeCoverPath,
+  wenkuVolumeFilePath,
+} from "../server/storage/paths.ts";
 
 const WEB_KEY = "web:syosetu:n9669bk";
 const WEB_PROVIDER = "syosetu";
@@ -396,6 +409,143 @@ class MockClient {
   }
 }
 
+function makeSyncSnapshot(): SyncStateSnapshotDto {
+  return {
+    activeJob: null,
+    queue: [],
+    lanes: {
+      web: { lane: "web", activeJob: null, queue: [] },
+      wenku: { lane: "wenku", activeJob: null, queue: [] },
+    },
+    autoRetryQueue: [],
+    manualRetryQueue: [],
+    schedule: {
+      enabled: true,
+      intervalHours: 24,
+      lastRunAt: null,
+      nextRunAt: null,
+    },
+    recentLogs: [],
+    history: [],
+  };
+}
+
+class MockSyncEngineError extends Error {
+  readonly code: string;
+  readonly status: number;
+
+  constructor(code: string, status: number, message?: string) {
+    super(message ?? code);
+    this.name = "SyncEngineError";
+    this.code = code;
+    this.status = status;
+  }
+}
+
+class MockSyncEngine {
+  pauseCalls: Array<SyncLane | undefined> = [];
+  resumeCalls: Array<SyncLane | undefined> = [];
+  cancelCalls: Array<SyncLane | undefined> = [];
+  triggerCalls: Array<{
+    req: SyncTriggerRequest;
+    trigger?: "manual" | "scheduled";
+  }> = [];
+  retryManualCalls: Array<SyncRetryRequest | undefined> = [];
+  dismissManualRetryCalls: Array<SyncRetryDismissRequest | undefined> = [];
+  pauseResult = false;
+  resumeResult = false;
+  cancelResult = false;
+  retryResponse: SyncTriggerResponse = {
+    status: "started",
+    jobId: "retry-job-1",
+  };
+  dismissResponse = { removed: 1 };
+  snapshot: SyncStateSnapshotDto = makeSyncSnapshot();
+  private jobCounter = 0;
+
+  async initHistory(): Promise<void> {}
+
+  async waitForIdle(): Promise<void> {}
+
+  trigger(
+    req: SyncTriggerRequest,
+    trigger: "manual" | "scheduled" = "manual",
+  ): SyncTriggerResponse {
+    if (req.scope !== "full" && req.scope !== "folder" && req.scope !== "book") {
+      throw new MockSyncEngineError("INVALID_SCOPE", 400);
+    }
+    if (req.scope === "book") {
+      const parsed = parseBookKey(
+        typeof req.bookKey === "string" ? req.bookKey : "",
+      );
+      if (!parsed || parsed.kind === "local") {
+        throw new MockSyncEngineError("LOCAL_BOOK_NOT_SYNCABLE", 400);
+      }
+    }
+    this.triggerCalls.push({ req, trigger });
+    const jobId = `mock-sync-${++this.jobCounter}`;
+    return { status: "started", jobId };
+  }
+
+  pause(lane?: SyncLane): boolean {
+    this.pauseCalls.push(lane);
+    return this.pauseResult;
+  }
+
+  resume(lane?: SyncLane): boolean {
+    this.resumeCalls.push(lane);
+    return this.resumeResult;
+  }
+
+  cancel(lane?: SyncLane): boolean {
+    this.cancelCalls.push(lane);
+    return this.cancelResult;
+  }
+
+  retryManual(req?: SyncRetryRequest): SyncTriggerResponse {
+    this.retryManualCalls.push(req);
+    return this.retryResponse;
+  }
+
+  async dismissManualRetry(
+    req?: SyncRetryDismissRequest,
+  ): Promise<{ removed: number }> {
+    this.dismissManualRetryCalls.push(req);
+    return this.dismissResponse;
+  }
+
+  getSnapshot(): SyncStateSnapshotDto {
+    return this.snapshot;
+  }
+}
+
+class MockScheduler {
+  enabled = true;
+  intervalHours = 24;
+  lastRunAt: string | null = null;
+  nextRunAt: string | null = null;
+  reconfigureCalls: SyncSettings[] = [];
+
+  async start(): Promise<void> {}
+
+  stop(): void {}
+
+  async reconfigure(sync: SyncSettings): Promise<void> {
+    this.reconfigureCalls.push({ ...sync });
+    this.enabled = sync.autoSyncEnabled;
+    this.intervalHours = sync.autoSyncIntervalHours;
+  }
+
+  getScheduleSnapshot(): SyncStateSnapshotDto["schedule"] {
+    return {
+      enabled: this.enabled,
+      intervalHours: this.intervalHours,
+      lastRunAt: this.lastRunAt,
+      nextRunAt: this.nextRunAt,
+    };
+  }
+}
+
 interface TestEnv {
   root: string;
   config: ServerConfig;
@@ -403,8 +553,8 @@ interface TestEnv {
   handler: (req: Request) => Promise<Response>;
   mockAuth: MockAuth;
   mockClient: MockClient;
-  scheduler: SyncScheduler;
-  syncEngine: SyncEngine;
+  scheduler: MockScheduler;
+  syncEngine: MockSyncEngine;
   close: () => Promise<void>;
 }
 
@@ -448,20 +598,9 @@ async function createEnv(
   const mockAuth = new MockAuth();
   const mockClient = new MockClient();
   const importer = new LocalImportService({ store, libraryDb, searchDb });
-  const syncEngine = new SyncEngine({
-    store,
-    libraryDb,
-    searchDb,
-    auth: mockAuth,
-    client: mockClient,
-    events,
-  });
+  const syncEngine = new MockSyncEngine();
   await syncEngine.initHistory();
-  const scheduler = new SyncScheduler({
-    store,
-    engine: syncEngine,
-    events,
-  });
+  const scheduler = new MockScheduler();
   await scheduler.start();
   const deps: AppRouterDeps = {
     config,
@@ -538,6 +677,301 @@ async function withEnv(
       if (!(err instanceof Deno.errors.NotFound)) throw err;
     }
   }
+}
+
+const WENKU_HTTP_ID = "w-http-1";
+const WENKU_HTTP_KEY = `wenku:${WENKU_HTTP_ID}`;
+const WENKU_HTTP_VOLUME_KEY = "vol-http-01";
+const WEB_ARCS_PROVIDER = "syosetu";
+const WEB_ARCS_NOVEL = "arcs-1";
+const WEB_ARCS_KEY = `web:${WEB_ARCS_PROVIDER}:${WEB_ARCS_NOVEL}`;
+const WEB_ARCS_VOLUME_1 = "vol-01";
+const WEB_ARCS_VOLUME_2 = "vol-02";
+
+const WENKU_COVER_BYTES = new Uint8Array([
+  0x89,
+  0x50,
+  0x4e,
+  0x47,
+  0x0d,
+  0x0a,
+  0x1a,
+  0x0a,
+  0x11,
+  0x22,
+  0x33,
+  0x44,
+]);
+const WENKU_ASSET_PNG_BYTES = new Uint8Array([
+  0x89,
+  0x50,
+  0x4e,
+  0x47,
+  0x0d,
+  0x0a,
+  0x1a,
+  0x0a,
+  0x55,
+  0x66,
+  0x77,
+  0x88,
+]);
+const WENKU_ASSET_SVG_BYTES = strToU8(
+  '<svg xmlns="http://www.w3.org/2000/svg" width="2" height="2"></svg>',
+);
+const WEB_VOL_1_COVER_BYTES = new Uint8Array([
+  0x89,
+  0x50,
+  0x4e,
+  0x47,
+  0x0d,
+  0x0a,
+  0x1a,
+  0x0a,
+  0xa1,
+  0xb2,
+  0xc3,
+  0xd4,
+]);
+const WEB_VOL_2_COVER_SVG = strToU8(
+  '<svg xmlns="http://www.w3.org/2000/svg"><rect width="3" height="3"/></svg>',
+);
+const WEB_ASSET_JPG_BYTES = new Uint8Array([
+  0xff,
+  0xd8,
+  0xff,
+  0xe0,
+  0x00,
+  0x10,
+  0x4a,
+  0x46,
+]);
+
+async function seedWenkuHttpFixture(
+  store: NovelStore,
+  dataRoot: string,
+): Promise<void> {
+  const now = "2026-02-01T00:00:00.000Z";
+  const volumeKey = WENKU_HTTP_VOLUME_KEY;
+  const meta: WenkuNovelDiskMeta = {
+    schemaVersion: 1,
+    bookKey: WENKU_HTTP_KEY,
+    wenkuId: WENKU_HTTP_ID,
+    title: "テスト文庫",
+    titleZh: "测试文库",
+    coverUrl: null,
+    coverFile: null,
+    authors: ["著者A"],
+    artists: [],
+    keywords: [],
+    publisher: null,
+    imprint: null,
+    latestPublishAt: null,
+    level: "general",
+    introduction: "介绍",
+    webIds: [],
+    glossary: {},
+    bibVolumes: [
+      {
+        asin: "vid-http-01",
+        title: "第一巻 魔法",
+        titleZh: "第一卷 魔法",
+        coverFile: `volumes/${volumeKey}.cover.png`,
+      },
+    ],
+    remoteVolumes: [
+      {
+        volumeId: "vid-http-01",
+        volumeKey,
+        total: 1,
+        gpt: 1,
+        sakura: 1,
+        format: "jsonl",
+        status: "ready",
+      },
+    ],
+    localFolders: [],
+    foldersHydratedAt: null,
+    autoSyncEnabled: true,
+    addedAt: now,
+    syncedAt: now,
+    updatedAt: now,
+  };
+  await store.writeWenkuMeta(meta);
+
+  const jsonlPath = wenkuVolumeFilePath(
+    dataRoot,
+    WENKU_HTTP_ID,
+    volumeKey,
+    "jsonl",
+  );
+  await writeJsonlAtomic(dataRoot, jsonlPath, [
+    makeChapterRecord(0, "ch-http-1", {
+      volumeKey,
+      volumeTitle: "第一巻 魔法",
+      volumeTitleZh: "第一卷 魔法",
+      titleJp: "第一話 魔法",
+      titleZh: "第一话 魔法",
+      paragraphs: ["魔法の杖。"],
+      gptParagraphs: ["魔法之杖。"],
+      sakuraParagraphs: ["魔法法杖。"],
+    }),
+  ]);
+  const jsonlBytes = await Deno.readFile(jsonlPath);
+  const sidecar: WenkuVolumeSidecarMeta = {
+    schemaVersion: 1,
+    volumeId: "vid-http-01",
+    volumeKey,
+    file: `${volumeKey}.jsonl`,
+    format: "jsonl",
+    title: "第一巻 魔法",
+    titleZh: "第一卷 魔法",
+    coverFile: `volumes/${volumeKey}.cover.png`,
+    chapterCount: 1,
+    planAVersion: 1,
+    mergeRev: 1,
+    sourceCounts: { total: 1, gpt: 1, sakura: 1 },
+    includedLangs: ["jp", "gpt", "sakura"],
+    fileSize: jsonlBytes.byteLength,
+    sha256: await sha256Hex(jsonlBytes),
+    builtAt: now,
+    toc: [{ href: "ch:ch-http-1", title: "第一话 魔法" }],
+  };
+  await store.writeWenkuVolumeSidecar(WENKU_HTTP_ID, sidecar);
+  await atomicWriteBytes(
+    dataRoot,
+    wenkuVolumeCoverPath(dataRoot, WENKU_HTTP_ID, volumeKey, "png"),
+    WENKU_COVER_BYTES,
+  );
+  const assetsDir = wenkuVolumeAssetsDir(dataRoot, WENKU_HTTP_ID, volumeKey);
+  await atomicWriteBytes(
+    dataRoot,
+    join(assetsDir, "img-001.png"),
+    WENKU_ASSET_PNG_BYTES,
+  );
+  await atomicWriteBytes(
+    dataRoot,
+    join(assetsDir, "img-002.svg"),
+    WENKU_ASSET_SVG_BYTES,
+  );
+  await atomicWriteBytes(
+    dataRoot,
+    join(assetsDir, "notes.txt"),
+    strToU8("not an image"),
+  );
+}
+
+async function seedWebArcsFixture(
+  store: NovelStore,
+  dataRoot: string,
+): Promise<void> {
+  const now = "2026-02-01T00:00:00.000Z";
+  const meta: WebNovelDiskMeta = {
+    schemaVersion: 1,
+    bookKey: WEB_ARCS_KEY,
+    providerId: WEB_ARCS_PROVIDER,
+    novelId: WEB_ARCS_NOVEL,
+    wenkuId: null,
+    titleJp: "二幕の物語",
+    titleZh: "两幕物语",
+    authors: [{ name: "著者", link: null }],
+    type: "連載中",
+    attentions: [],
+    keywords: [],
+    introductionJp: "紹介",
+    introductionZh: "简介",
+    glossary: {},
+    toc: [
+      {
+        titleJp: "第一幕 序章",
+        titleZh: "第一幕 序章",
+        chapterId: null,
+        createAt: null,
+      },
+      {
+        titleJp: "第一話 始まり",
+        titleZh: "第一章 开始",
+        chapterId: "a1",
+        createAt: 1,
+      },
+      {
+        titleJp: "第二幕 終章",
+        titleZh: "第二幕 终章",
+        chapterId: null,
+        createAt: null,
+      },
+      {
+        titleJp: "第二話 終わり",
+        titleZh: "第二章 结束",
+        chapterId: "b1",
+        createAt: 2,
+      },
+    ],
+    volumes: [
+      {
+        volumeKey: WEB_ARCS_VOLUME_1,
+        title: "第一幕 序章",
+        titleZh: "第一幕 序章",
+        coverFile: "assets/vol-01.cover.png",
+      },
+      {
+        volumeKey: WEB_ARCS_VOLUME_2,
+        title: "第二幕 終章",
+        titleZh: "第二幕 终章",
+        coverFile: "assets/vol-02.cover.svg",
+      },
+    ],
+    chapterSeqMap: { a1: 0, b1: 1 },
+    nextChapterSeq: 2,
+    localFolders: [],
+    foldersHydratedAt: null,
+    autoSyncEnabled: true,
+    syncComplete: true,
+    syncWatermark: {
+      total: 2,
+      jp: 2,
+      gpt: 2,
+      sakura: 2,
+      remoteUpdateAt: null,
+    },
+    addedAt: now,
+    syncedAt: now,
+    updatedAt: now,
+  };
+  await store.writeWebMeta(meta);
+  await writeJsonlAtomic(
+    dataRoot,
+    webPackPath(dataRoot, WEB_ARCS_PROVIDER, WEB_ARCS_NOVEL, 0),
+    [
+      makeChapterRecord(0, "a1", {
+        volumeKey: WEB_ARCS_VOLUME_1,
+        titleJp: "第一話 始まり",
+        titleZh: "第一章 开始",
+        paragraphs: ["始まりの物語。"],
+        gptParagraphs: ["开始的故事。"],
+        sakuraParagraphs: ["开始的故事。"],
+      }),
+      makeChapterRecord(1, "b1", {
+        volumeKey: WEB_ARCS_VOLUME_2,
+        titleJp: "第二話 終わり",
+        titleZh: "第二章 结束",
+        paragraphs: ["終わりの物語。"],
+        gptParagraphs: ["结束的故事。"],
+        sakuraParagraphs: ["结束的故事。"],
+      }),
+    ],
+  );
+  const bookDir = webBookDir(dataRoot, WEB_ARCS_PROVIDER, WEB_ARCS_NOVEL);
+  await atomicWriteBytes(
+    dataRoot,
+    join(bookDir, "assets", "vol-01.cover.png"),
+    WEB_VOL_1_COVER_BYTES,
+  );
+  await atomicWriteBytes(
+    dataRoot,
+    join(bookDir, "assets", "vol-02.cover.svg"),
+    WEB_VOL_2_COVER_SVG,
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -1578,5 +2012,393 @@ Deno.test("HTTP API: SSE snapshot, static SPA strict CSP, auth/sync/system", asy
       ),
     );
     await env.deps.rebuilder.waitForPhase2();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 8. Book assets, volume covers/groups, and per-lane sync controls
+// ---------------------------------------------------------------------------
+
+Deno.test("HTTP API: safe book assets endpoint serves images and rejects traversal/non-images", async () => {
+  await withEnv(async (env) => {
+    const dataRoot = env.deps.store.dataRoot;
+    await seedWenkuHttpFixture(env.deps.store, dataRoot);
+    await env.deps.rebuilder.reconcile();
+
+    const wenkuEnc = encodeURIComponent(WENKU_HTTP_KEY);
+    const assetBase = `http://localhost/api/books/${wenkuEnc}/assets`;
+    const pngUrl =
+      `${assetBase}/volumes/${WENKU_HTTP_VOLUME_KEY}.assets/img-001.png`;
+
+    let res = await env.handler(new Request(pngUrl));
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get("content-type"), "image/png");
+    assert.equal(
+      res.headers.get("cache-control"),
+      "public, max-age=31536000, immutable",
+    );
+    assert.equal(res.headers.get("x-content-type-options"), "nosniff");
+    const etag = res.headers.get("etag");
+    assert.ok(etag);
+    assert.deepEqual(
+      new Uint8Array(await res.arrayBuffer()),
+      WENKU_ASSET_PNG_BYTES,
+    );
+
+    res = await env.handler(
+      new Request(pngUrl, { headers: { "If-None-Match": etag! } }),
+    );
+    assert.equal(res.status, 304);
+    await res.body?.cancel();
+
+    res = await env.handler(new Request(pngUrl, { method: "HEAD" }));
+    assert.equal(res.status, 200);
+    assert.equal(
+      res.headers.get("content-length"),
+      String(WENKU_ASSET_PNG_BYTES.byteLength),
+    );
+    assert.equal(res.headers.get("etag"), etag);
+    assert.equal((await res.arrayBuffer()).byteLength, 0);
+
+    res = await env.handler(
+      new Request(
+        `${assetBase}/volumes/${WENKU_HTTP_VOLUME_KEY}.assets/img-002.svg`,
+      ),
+    );
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get("content-type"), "image/svg+xml");
+    assert.deepEqual(
+      new Uint8Array(await res.arrayBuffer()),
+      WENKU_ASSET_SVG_BYTES,
+    );
+
+    // Wenku volume JSONL inside bookDir must never be served.
+    res = await env.handler(
+      new Request(`${assetBase}/volumes/${WENKU_HTTP_VOLUME_KEY}.jsonl`),
+    );
+    assert.ok([400, 404].includes(res.status));
+    await res.body?.cancel();
+
+    // Non-image extension inside an allowed assets dir is rejected.
+    res = await env.handler(
+      new Request(
+        `${assetBase}/volumes/${WENKU_HTTP_VOLUME_KEY}.assets/notes.txt`,
+      ),
+    );
+    assert.ok([400, 404].includes(res.status));
+    await res.body?.cancel();
+
+    // Traversal attempts against meta.json are rejected.
+    const traversalUrls = [
+      `${assetBase}/../meta.json`,
+      `${assetBase}/%2e%2e/meta.json`,
+      `${assetBase}/..%2fmeta.json`,
+      `${assetBase}/volumes/${WENKU_HTTP_VOLUME_KEY}.assets/..%2f..%2f..%2fmeta.json`,
+    ];
+    for (const traversalUrl of traversalUrls) {
+      res = await env.handler(new Request(traversalUrl));
+      assert.ok(
+        [400, 404].includes(res.status),
+        `expected reject for ${traversalUrl}, got ${res.status}`,
+      );
+      await res.body?.cancel();
+    }
+
+    // Non-image Web asset extension rejected.
+    res = await env.handler(
+      new Request(
+        `http://localhost/api/books/${
+          encodeURIComponent(WEB_KEY)
+        }/assets/assets/meta.json`,
+      ),
+    );
+    assert.ok([400, 404].includes(res.status));
+    await res.body?.cancel();
+
+    // Web illustrations under <bookDir>/assets are served.
+    const webDir = webBookDir(
+      dataRoot,
+      WEB_PROVIDER,
+      WEB_NOVEL,
+    );
+    await atomicWriteBytes(
+      dataRoot,
+      join(webDir, "assets", "img-001.jpg"),
+      WEB_ASSET_JPG_BYTES,
+    );
+    const webEnc = encodeURIComponent(WEB_KEY);
+    for (
+      const url of [
+        `http://localhost/api/books/${webEnc}/assets/assets/img-001.jpg`,
+        `http://localhost/api/books/${webEnc}/assets/img-001.jpg`,
+      ]
+    ) {
+      res = await env.handler(new Request(url));
+      assert.equal(res.status, 200);
+      assert.equal(res.headers.get("content-type"), "image/jpeg");
+      assert.deepEqual(
+        new Uint8Array(await res.arrayBuffer()),
+        WEB_ASSET_JPG_BYTES,
+      );
+    }
+  });
+});
+
+Deno.test("HTTP API: Wenku/Web volume covers, webVolumes detail, and manifest volume metadata", async () => {
+  await withEnv(async (env) => {
+    const dataRoot = env.deps.store.dataRoot;
+    await seedWenkuHttpFixture(env.deps.store, dataRoot);
+    await seedWebArcsFixture(env.deps.store, dataRoot);
+    await env.deps.rebuilder.reconcile();
+
+    const wenkuEnc = encodeURIComponent(WENKU_HTTP_KEY);
+    const wenkuVolumeParam = encodeURIComponent(WENKU_HTTP_VOLUME_KEY);
+    let res = await env.handler(
+      new Request(
+        `http://localhost/api/books/${wenkuEnc}/cover?volumeKey=${wenkuVolumeParam}`,
+      ),
+    );
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get("content-type"), "image/png");
+    assert.deepEqual(
+      new Uint8Array(await res.arrayBuffer()),
+      WENKU_COVER_BYTES,
+    );
+
+    const wenkuAliasUrl =
+      `http://localhost/api/books/${wenkuEnc}/volumes/${wenkuVolumeParam}/cover`;
+    res = await env.handler(new Request(wenkuAliasUrl));
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get("content-type"), "image/png");
+    assert.deepEqual(
+      new Uint8Array(await res.arrayBuffer()),
+      WENKU_COVER_BYTES,
+    );
+
+    res = await env.handler(
+      new Request(wenkuAliasUrl, { method: "HEAD" }),
+    );
+    assert.equal(res.status, 200);
+    assert.equal(
+      res.headers.get("content-length"),
+      String(WENKU_COVER_BYTES.byteLength),
+    );
+    assert.equal((await res.arrayBuffer()).byteLength, 0);
+
+    res = await env.handler(
+      new Request(
+        `http://localhost/api/books/${wenkuEnc}/manifest?volumeKey=${wenkuVolumeParam}`,
+      ),
+    );
+    assert.equal(res.status, 200);
+    const wenkuManifest = await res.json() as ReaderManifestDto;
+    assert.equal(wenkuManifest.volumeKey, WENKU_HTTP_VOLUME_KEY);
+    assert.equal(wenkuManifest.volumeTitle, "第一卷 魔法");
+    assert.equal(
+      wenkuManifest.volumeCoverUrl,
+      `/api/books/${wenkuEnc}/cover?volumeKey=${wenkuVolumeParam}`,
+    );
+    assert.equal(wenkuManifest.sections?.length, 1);
+    assert.equal(
+      wenkuManifest.sections?.[0].volumeKey,
+      WENKU_HTTP_VOLUME_KEY,
+    );
+    assert.equal(wenkuManifest.sections?.[0].volumeTitle, "第一巻 魔法");
+    assert.equal(wenkuManifest.sections?.[0].volumeTitleZh, "第一卷 魔法");
+    assert.equal(
+      wenkuManifest.sections?.[0].volumeCoverUrl,
+      wenkuManifest.volumeCoverUrl,
+    );
+
+    const webEnc = encodeURIComponent(WEB_ARCS_KEY);
+    res = await env.handler(
+      new Request(`http://localhost/api/books/${webEnc}`),
+    );
+    assert.equal(res.status, 200);
+    const webDetail = await res.json() as BookDetailDto;
+    assert.equal(webDetail.webVolumes?.length, 2);
+    assert.equal(webDetail.webVolumes?.[0].volumeKey, WEB_ARCS_VOLUME_1);
+    assert.equal(webDetail.webVolumes?.[0].hasCover, true);
+    assert.equal(
+      webDetail.webVolumes?.[0].coverUrl,
+      `/api/books/${webEnc}/cover?volumeKey=${WEB_ARCS_VOLUME_1}`,
+    );
+    assert.equal(webDetail.webVolumes?.[1].volumeKey, WEB_ARCS_VOLUME_2);
+    assert.equal(
+      webDetail.webVolumes?.[1].coverUrl,
+      `/api/books/${webEnc}/cover?volumeKey=${WEB_ARCS_VOLUME_2}`,
+    );
+
+    res = await env.handler(
+      new Request(`http://localhost/api/books/${webEnc}/manifest`),
+    );
+    assert.equal(res.status, 200);
+    const webManifest = await res.json() as ReaderManifestDto;
+    assert.equal(webManifest.sections?.length, 2);
+    assert.equal(webManifest.sections?.[0].volumeKey, WEB_ARCS_VOLUME_1);
+    assert.equal(webManifest.sections?.[0].volumeTitle, "第一幕 序章");
+    assert.equal(webManifest.sections?.[0].volumeTitleZh, "第一幕 序章");
+    assert.equal(
+      webManifest.sections?.[0].volumeCoverUrl,
+      `/api/books/${webEnc}/cover?volumeKey=${WEB_ARCS_VOLUME_1}`,
+    );
+    assert.equal(webManifest.sections?.[1].volumeKey, WEB_ARCS_VOLUME_2);
+    assert.equal(webManifest.sections?.[1].volumeTitle, "第二幕 终章");
+    assert.equal(webManifest.sections?.[1].volumeTitleZh, "第二幕 终章");
+    assert.equal(
+      webManifest.sections?.[1].volumeCoverUrl,
+      `/api/books/${webEnc}/cover?volumeKey=${WEB_ARCS_VOLUME_2}`,
+    );
+
+    res = await env.handler(
+      new Request(
+        `http://localhost/api/books/${webEnc}/cover?volumeKey=${WEB_ARCS_VOLUME_1}`,
+      ),
+    );
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get("content-type"), "image/png");
+    assert.deepEqual(
+      new Uint8Array(await res.arrayBuffer()),
+      WEB_VOL_1_COVER_BYTES,
+    );
+
+    res = await env.handler(
+      new Request(
+        `http://localhost/api/books/${webEnc}/volumes/${WEB_ARCS_VOLUME_2}/cover`,
+      ),
+    );
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get("content-type"), "image/svg+xml");
+    assert.deepEqual(
+      new Uint8Array(await res.arrayBuffer()),
+      WEB_VOL_2_COVER_SVG,
+    );
+  });
+});
+
+Deno.test("HTTP API: per-lane sync controls and manual retry endpoints", async () => {
+  await withEnv(async (env) => {
+    const engine = env.syncEngine;
+    engine.pauseResult = true;
+    engine.resumeResult = true;
+    engine.cancelResult = true;
+
+    let res = await env.handler(
+      jsonRequest("POST", "/api/sync/pause", { lane: "web" }),
+    );
+    assert.equal(res.status, 200);
+    assert.deepEqual(await res.json(), { ok: true });
+    assert.equal(engine.pauseCalls.at(-1), "web");
+
+    res = await env.handler(
+      new Request("http://localhost/api/sync/pause?lane=wenku", {
+        method: "POST",
+      }),
+    );
+    assert.equal(res.status, 200);
+    assert.deepEqual(await res.json(), { ok: true });
+    assert.equal(engine.pauseCalls.at(-1), "wenku");
+
+    // Query param lane takes precedence over the JSON body.
+    res = await env.handler(
+      new Request("http://localhost/api/sync/pause?lane=web", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ lane: "wenku" }),
+      }),
+    );
+    assert.equal(res.status, 200);
+    assert.equal(engine.pauseCalls.at(-1), "web");
+
+    res = await env.handler(
+      jsonRequest("POST", "/api/sync/resume", { lane: "wenku" }),
+    );
+    assert.equal(res.status, 200);
+    assert.deepEqual(await res.json(), { ok: true });
+    assert.equal(engine.resumeCalls.at(-1), "wenku");
+
+    res = await env.handler(
+      new Request("http://localhost/api/sync/cancel", { method: "POST" }),
+    );
+    assert.equal(res.status, 200);
+    assert.deepEqual(await res.json(), { ok: true });
+    assert.equal(engine.cancelCalls.at(-1), undefined);
+
+    res = await env.handler(
+      new Request("http://localhost/api/sync/cancel?lane=wenku", {
+        method: "POST",
+      }),
+    );
+    assert.equal(res.status, 200);
+    assert.deepEqual(await res.json(), { ok: true });
+    assert.equal(engine.cancelCalls.at(-1), "wenku");
+
+    res = await env.handler(
+      jsonRequest("POST", "/api/sync/pause", { lane: "bogus" }),
+    );
+    assert.equal(res.status, 400);
+    assert.equal(
+      (await res.json() as ApiErrorEnvelope).error.code,
+      "INVALID_LANE",
+    );
+    res = await env.handler(
+      new Request("http://localhost/api/sync/resume?lane=bogus", {
+        method: "POST",
+      }),
+    );
+    assert.equal(res.status, 400);
+    assert.equal(
+      (await res.json() as ApiErrorEnvelope).error.code,
+      "INVALID_LANE",
+    );
+
+    res = await env.handler(
+      jsonRequest("POST", "/api/sync/retry", {
+        bookKey: WEB_KEY,
+        lane: "web",
+      }),
+    );
+    assert.equal(res.status, 202);
+    assert.deepEqual(await res.json(), engine.retryResponse);
+    assert.deepEqual(engine.retryManualCalls.at(-1), {
+      bookKey: WEB_KEY,
+      lane: "web",
+    });
+
+    res = await env.handler(
+      new Request("http://localhost/api/sync/retry", { method: "POST" }),
+    );
+    assert.equal(res.status, 202);
+    assert.deepEqual(await res.json(), engine.retryResponse);
+    assert.deepEqual(engine.retryManualCalls.at(-1), {});
+
+    engine.dismissResponse = { removed: 2 };
+    res = await env.handler(
+      jsonRequest("POST", "/api/sync/retry/dismiss", {
+        bookKey: WENKU_HTTP_KEY,
+        lane: "wenku",
+      }),
+    );
+    assert.equal(res.status, 200);
+    assert.deepEqual(await res.json(), { removed: 2 });
+    assert.deepEqual(engine.dismissManualRetryCalls.at(-1), {
+      bookKey: WENKU_HTTP_KEY,
+      lane: "wenku",
+    });
+
+    res = await env.handler(
+      new Request(
+        `http://localhost/api/sync/retry?bookKey=${
+          encodeURIComponent(WEB_KEY)
+        }&lane=web`,
+        { method: "DELETE" },
+      ),
+    );
+    assert.equal(res.status, 200);
+    assert.deepEqual(await res.json(), { removed: 2 });
+    assert.deepEqual(engine.dismissManualRetryCalls.at(-1), {
+      bookKey: WEB_KEY,
+      lane: "web",
+    });
   });
 });

@@ -2,6 +2,8 @@
 // Zero Deno or DOM dependencies — pure TypeScript only.
 
 export type BookKind = "web" | "wenku" | "local";
+export type SyncLane = "web" | "wenku";
+export type SyncLaneFilter = "all" | SyncLane;
 export type LocalBookFormat = "epub" | "txt";
 export type WenkuVolumeFormat = "epub" | "jsonl";
 export type LangKey = "sakura" | "gpt" | "jp";
@@ -120,6 +122,14 @@ export interface WebSyncWatermark {
   remoteUpdateAt: number | null;
 }
 
+export interface BookVolumeMeta {
+  volumeKey: string;
+  title: string;
+  titleZh?: string | null;
+  coverFile?: string | null;
+  chapterCount?: number;
+}
+
 export interface WebNovelDiskMeta {
   schemaVersion: 1;
   bookKey: string;
@@ -136,6 +146,8 @@ export interface WebNovelDiskMeta {
   introductionZh?: string | null;
   glossary: Record<string, string>;
   toc: WebNovelTocItem[];
+  /** Optional grouped volumes/arcs (shared structure with Wenku; supports optional per-volume coverFile). */
+  volumes?: BookVolumeMeta[];
   /** Immutable chapterId -> 0-based seq (pack = Math.floor(seq / 100)). Never shifts on mid-TOC inserts! */
   chapterSeqMap: Record<string, number>;
   nextChapterSeq: number;
@@ -211,8 +223,15 @@ export interface WenkuVolumeSidecarMeta {
   schemaVersion: 1;
   volumeId: string;
   volumeKey: string;
-  file: string; // `<volKey>.epub` or `<volKey>.jsonl`
+  file: string; // canonical `<volKey>.jsonl` (or legacy `<volKey>.epub`)
   format: WenkuVolumeFormat;
+  /** Upstream Novelia source volume format before conversion ("epub" | "txt"). */
+  sourceFormat?: "epub" | "txt";
+  /** Optional volume display titles & relative cover path inside the book directory. */
+  title?: string | null;
+  titleZh?: string | null;
+  coverFile?: string | null;
+  chapterCount?: number;
   planAVersion: 1;
   mergeRev: number;
   sourceCounts: { total: number; gpt: number; sakura: number };
@@ -310,6 +329,7 @@ export interface ReadingProgress {
 
 export interface SyncRunRecord {
   jobId: string;
+  lane?: SyncLane;
   scope: "full" | "folder" | "book";
   trigger: "manual" | "scheduled";
   startedAt: string;
@@ -323,11 +343,25 @@ export interface SyncRunRecord {
   errorMessage?: string | null;
 }
 
+export interface ManualRetryItem {
+  bookKey: string;
+  lane: SyncLane;
+  title: string;
+  mode: "delta" | "check_retranslations" | "force_full";
+  attempts: number;
+  lastErrorCode: string;
+  lastErrorMessage: string;
+  firstFailedAt: string;
+  lastFailedAt: string;
+}
+
 export interface SyncStatusDiskState {
   schemaVersion: 1;
   lastScheduledRunAt: string | null;
   nextScheduledRunAt: string | null;
   history: SyncRunRecord[]; // capped to last 30 runs
+  /** Books that failed after exhausting 3 automatic exponential-backoff retries; persisted for manual retry. */
+  manualRetryQueue?: ManualRetryItem[];
 }
 
 export interface FontInfo {

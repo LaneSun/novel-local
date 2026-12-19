@@ -789,28 +789,38 @@ export class NovelStore {
   > {
     const parsed = parseBookKey(bookKey);
     if (!parsed) return null;
-    if (parsed.kind === "web") return null;
     if (!coverFile || typeof coverFile !== "string") return null;
     if (!isSafeCoverRelativePath(coverFile)) return null;
 
     const bookDir = bookDirForKey(this.dataRoot, bookKey);
-    const absPath = join(bookDir, coverFile);
-    const rel = relative(bookDir, absPath).replaceAll("\\", "/");
-    if (!rel || rel.startsWith("..") || rel.startsWith("/")) return null;
+    const candidates = [
+      join(bookDir, coverFile),
+      join(this.dataRoot, coverFile),
+    ];
 
-    let stat: Deno.FileInfo;
-    try {
-      stat = await Deno.stat(absPath);
-    } catch (err) {
-      if (
-        err instanceof Deno.errors.NotFound ||
-        err instanceof Deno.errors.NotADirectory
-      ) {
-        return null;
+    let absPath: string | null = null;
+    let stat: Deno.FileInfo | null = null;
+    for (const candidate of candidates) {
+      const rel = relative(bookDir, candidate).replaceAll("\\", "/");
+      if (!rel || rel.startsWith("..") || rel.startsWith("/")) continue;
+      try {
+        const info = await Deno.stat(candidate);
+        if (info.isFile) {
+          absPath = candidate;
+          stat = info;
+          break;
+        }
+      } catch (err) {
+        if (
+          err instanceof Deno.errors.NotFound ||
+          err instanceof Deno.errors.NotADirectory
+        ) {
+          continue;
+        }
+        throw err;
       }
-      throw err;
     }
-    if (!stat.isFile) return null;
+    if (!absPath || !stat) return null;
 
     const size = stat.size;
     const mtimeMs = Math.trunc(stat.mtime?.getTime() ?? 0);
