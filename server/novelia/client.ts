@@ -6,6 +6,7 @@ import {
   type NoveliaAuthManager,
 } from "./auth.ts";
 import { TokenBucketLimiter } from "./rate_limiter.ts";
+import type { SyncSettings } from "@shared/prefs.ts";
 
 export interface RemoteFavoredList {
   favoredWeb: { id: string; title: string }[];
@@ -259,8 +260,8 @@ export class NoveliaClient {
   private readonly baseUrlWithSlash: string;
   private readonly baseUrlOrigin: string;
   private readonly fetchFn: typeof fetch;
-  private readonly jsonLimiter: TokenBucketLimiter;
-  private readonly wenkuFileLimiter: TokenBucketLimiter;
+  private jsonLimiter: TokenBucketLimiter;
+  private wenkuFileLimiter: TokenBucketLimiter;
   private readonly retryDelaysMs: number[];
 
   constructor(options: NoveliaClientOptions) {
@@ -287,6 +288,28 @@ export class NoveliaClient {
     this.retryDelaysMs = options.retryDelaysMs
       ? [...options.retryDelaysMs]
       : [...DEFAULT_RETRY_DELAYS_MS];
+  }
+
+  /** Hot-update polite rate limiters when the user edits sync settings. */
+  updateRateLimits(
+    sync: Pick<SyncSettings, "jsonConcurrency" | "jsonRps" | "wenkuCooldownMs">,
+  ): void {
+    const jsonConcurrency = Math.max(1, Math.min(4, Math.trunc(sync.jsonConcurrency || 2)));
+    const jsonRps = Math.max(0.2, Math.min(5, Number(sync.jsonRps) || 2));
+    const wenkuCooldownMs = Math.max(500, Math.min(10_000, Math.trunc(sync.wenkuCooldownMs || 1500)));
+    this.jsonLimiter = new TokenBucketLimiter({
+      maxConcurrency: jsonConcurrency,
+      rps: jsonRps,
+      minJitterMs: 100,
+      maxJitterMs: 350,
+    });
+    this.wenkuFileLimiter = new TokenBucketLimiter({
+      maxConcurrency: 1,
+      rps: 1,
+      minIntervalMs: wenkuCooldownMs,
+      minJitterMs: 0,
+      maxJitterMs: 750,
+    });
   }
 
   private buildUrl(path: string): string {
