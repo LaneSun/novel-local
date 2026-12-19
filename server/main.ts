@@ -32,6 +32,8 @@ export async function startServer(
   const store = new NovelStore({
     dataRoot: config.dataRoot,
     cacheDir: config.cacheDir,
+    configFilePath: config.configFilePath,
+    tomlSections: config.tomlSections,
   });
   const libraryDb = new LibraryDb(config.cacheDir);
   const searchDb = new SearchDb(config.cacheDir);
@@ -105,7 +107,7 @@ export async function startServer(
       port: config.port,
       onListen: () => {
         console.log(
-          `novel-local listening on http://${config.host}:${config.port} | dataRoot=${config.dataRoot}`,
+          `novel-local listening on http://${config.host}:${config.port} | config=${config.configFilePath} | dataRoot=${config.dataRoot}`,
         );
       },
     },

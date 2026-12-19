@@ -1,0 +1,63 @@
+# novel-local application configuration & settings
+# Copy this file to `config.toml` in the application root directory and customize.
+# Relative paths are resolved relative to the directory containing `config.toml`.
+# Environment variables (NOVEL_CONFIG, NOVEL_HOST, NOVEL_PORT, NOVEL_DATA_ROOT,
+# NOVEL_CACHE_DIR, NOVEL_RUNTIME_DIR, NOVEL_WEB_DIST_DIR, NOVEL_ENV_FILE) override values below.
+
+[server]
+host = "0.0.0.0"
+port = 8787
+web_dist_dir = "dist/web"
+
+[storage]
+# Portable library root (SSOT: Web/Wenku/Local books, JSONL chapters, fonts, folders, progress).
+# Example: "/data/NovelStore" or "./NovelStore"
+data_root = "./NovelStore"
+# Leave empty to store ephemeral SQLite caches under "<data_root>/.cache"
+cache_dir = ""
+# Local-only runtime directory for Novelia refresh-token session (kept outside data_root)
+runtime_dir = ".runtime"
+
+[auth]
+# Path to .env containing NOVEL_USER_ID & NOVEL_USER_PASS (never stored in data_root)
+env_file = ".env"
+
+[sync]
+auto_sync_enabled = true
+auto_sync_interval_hours = 24
+json_concurrency = 2
+json_rps = 2
+wenku_cooldown_ms = 1500
+
+[ui]
+library_view = "list"
+default_sort = "last_read"
+
+[reader]
+theme = "cool-white"
+follow_theme_sitewide = true
+flow = "paginated"
+columns = "single"
+primary_font = "serif"
+jp_font = "auto-jp-mincho"
+font_size = 18
+line_height = 1.8
+paragraph_spacing = 0.75
+pair_spacing = 0.25
+text_indent = 2
+max_width = 720
+show_ambient_footer = true
+updated_at = 0
+
+[reader.translation]
+layer_order = ["sakura", "gpt", "jp"]
+primary_zh_only = true
+secondary_opacity = 0.7
+secondary_scale = 0.9
+show_source_badge = false
+show_furigana = true
+
+[reader.translation.enabled]
+sakura = true
+gpt = true
+jp = false

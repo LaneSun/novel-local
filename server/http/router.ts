@@ -1853,6 +1853,7 @@ export function createAppHandler(
       thumbsBytes: await directoryBytes(cacheThumbsDir(deps.config.cacheDir)),
     };
     const info: SystemInfoDto = {
+      configFilePath: deps.config.configFilePath,
       dataRoot: deps.config.dataRoot,
       cacheDir: deps.config.cacheDir,
       storeId: manifest.storeId,

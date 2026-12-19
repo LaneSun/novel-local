@@ -1,5 +1,7 @@
 {
   "name": "novel-local",
+  "description": "Write.as-inspired self-hosted light novel library & web reader for Novelia and local EPUB/TXT books",
+  "license": "0BSD",
   "private": true,
   "type": "module",
   "dependencies": {

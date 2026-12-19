@@ -350,6 +350,7 @@ export interface RebuildStateSnapshotDto {
 }
 
 export interface SystemInfoDto {
+  configFilePath: string;
   dataRoot: string;
   cacheDir: string;
   storeId: string;

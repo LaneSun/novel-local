@@ -1,6 +1,7 @@
 {
   "name": "novel-local",
   "version": "0.1.0",
+  "exports": "./server/main.ts",
   "nodeModulesDir": "auto",
   "tasks": {
     "dev": "deno run -A scripts/dev.ts",
@@ -11,12 +12,16 @@
     "check:server": "deno check server/main.ts shared/models.ts shared/jsonl.ts shared/prefs.ts shared/api.ts shared/sse.ts",
     "check:web": "deno run -A npm:typescript/tsc -p tsconfig.web.json --noEmit",
     "check": "deno task check:server && deno task check:web",
-    "test": "deno test -A tests/"
+    "test": "deno test -A tests/",
+    "service:install:user": "bash scripts/install-service.sh --user install",
+    "service:uninstall:user": "bash scripts/install-service.sh --user uninstall",
+    "service:status:user": "bash scripts/install-service.sh --user status"
   },
   "imports": {
     "@shared/": "./shared/",
     "@std/path": "jsr:@std/path@^1.0.8",
     "@std/fs": "jsr:@std/fs@^1.0.8",
+    "@std/toml": "jsr:@std/toml@^1.0.4",
     "fflate": "npm:fflate@^0.8.2",
     "linkedom": "npm:linkedom@^0.18.9",
     "ulid": "npm:ulid@^2.3.0"

@@ -91,7 +91,7 @@ export function safeBookKeyFilename(bookKey: string): string {
 }
 
 // ---------------------------------------------------------------------------
-// On-disk canonical metadata files in /mnt/DataPool/NovelStore
+// On-disk canonical metadata files in the NovelStore data root
 // ---------------------------------------------------------------------------
 
 export interface StoreManifest {

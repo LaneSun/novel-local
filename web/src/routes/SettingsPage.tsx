@@ -1154,6 +1154,16 @@ export function SettingsPage() {
         >
           {(info) => (
             <dl class="mt-4 flex flex-col divide-y divide-[var(--border-hairline)] border-y border-[var(--border-hairline)] text-[12px]">
+              <Show when={info().configFilePath}>
+                <div class="flex flex-col gap-1 py-2 sm:flex-row sm:items-baseline sm:gap-4">
+                  <dt class="w-[128px] shrink-0 text-[11px] uppercase tracking-[0.12em] text-[var(--ink-muted)]">
+                    应用配置文件
+                  </dt>
+                  <dd class="min-w-0 break-all font-mono-editorial text-[var(--ink-primary)]">
+                    {info().configFilePath}
+                  </dd>
+                </div>
+              </Show>
               <div class="flex flex-col gap-1 py-2 sm:flex-row sm:items-baseline sm:gap-4">
                 <dt class="w-[128px] shrink-0 text-[11px] uppercase tracking-[0.12em] text-[var(--ink-muted)]">
                   数据根目录

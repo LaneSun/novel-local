@@ -1,6 +1,8 @@
-# Secrets & runtime session (NEVER commit!)
+# Secrets, machine-specific config & runtime session (NEVER commit!)
 .env
 .env.*
+!.env.example
+config.toml
 .runtime/
 
 # Dependencies & build artifacts

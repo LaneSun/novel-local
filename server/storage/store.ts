@@ -1,5 +1,14 @@
 import { basename, extname, join, relative } from "@std/path";
 import { ulid } from "ulid";
+import {
+  atomicWriteTextSameDir,
+  DEFAULT_SERVER_TOML_SECTIONS,
+  formatConfigToml,
+  mergeServerTomlSections,
+  readConfigToml,
+  writeConfigTomlExclusive,
+  type RawServerTomlSections,
+} from "../config_toml.ts";
 import type { FontsListResponse } from "@shared/api.ts";
 import type {
   FolderDefinition,
@@ -185,11 +194,20 @@ function isSafeCoverRelativePath(coverFile: string): boolean {
 export class NovelStore {
   readonly dataRoot: string;
   readonly cacheDir: string;
+  readonly configFilePath: string | null;
+  private readonly tomlSections: RawServerTomlSections;
   readonly mutex = new KeyedMutex();
 
-  constructor(config: { dataRoot: string; cacheDir: string }) {
+  constructor(config: {
+    dataRoot: string;
+    cacheDir: string;
+    configFilePath?: string | null;
+    tomlSections?: RawServerTomlSections;
+  }) {
     this.dataRoot = config.dataRoot;
     this.cacheDir = config.cacheDir;
+    this.configFilePath = config.configFilePath ?? null;
+    this.tomlSections = config.tomlSections ?? DEFAULT_SERVER_TOML_SECTIONS;
   }
 
   async ensureInitialized(): Promise<StoreManifest> {
@@ -224,9 +242,21 @@ export class NovelStore {
       }
     }
 
-    const settingsFile = settingsPath(this.dataRoot);
-    if ((await readJsonIfExists<unknown>(settingsFile)) === null) {
-      await writeJsonExclusive(settingsFile, createDefaultAppSettings());
+    if (this.configFilePath) {
+      const existingToml = await readConfigToml(this.configFilePath);
+      if (!existingToml) {
+        const legacySettings = await this.readLegacyJsonSettings();
+        await writeConfigTomlExclusive(
+          this.configFilePath,
+          this.tomlSections,
+          legacySettings ?? createDefaultAppSettings(),
+        );
+      }
+    } else {
+      const settingsFile = settingsPath(this.dataRoot);
+      if ((await readJsonIfExists<unknown>(settingsFile)) === null) {
+        await writeJsonExclusive(settingsFile, createDefaultAppSettings());
+      }
     }
 
     const foldersFile = foldersPath(this.dataRoot);
@@ -238,15 +268,15 @@ export class NovelStore {
   }
 
   // -------------------------------------------------------------------------
-  // Settings
+  // Settings (default: app-directory TOML; legacy state/settings.json fallback)
   // -------------------------------------------------------------------------
 
-  private async readSettingsUnlocked(): Promise<AppSettingsDiskState> {
+  private async readLegacyJsonSettings(): Promise<AppSettingsDiskState | null> {
     const disk = await readJsonIfExists<Partial<AppSettingsDiskState>>(
       settingsPath(this.dataRoot),
     );
     if (!disk || typeof disk !== "object") {
-      return createDefaultAppSettings();
+      return null;
     }
     return {
       schemaVersion: 1,
@@ -259,6 +289,29 @@ export class NovelStore {
       sync: mergeDefined(DEFAULT_SYNC_SETTINGS, disk.sync),
       ui: mergeDefined(DEFAULT_UI_SETTINGS, disk.ui),
     };
+  }
+
+  private async readSettingsUnlocked(): Promise<AppSettingsDiskState> {
+    if (this.configFilePath) {
+      const parsed = await readConfigToml(this.configFilePath);
+      if (parsed?.hasAppSettings) {
+        return parsed.appSettings;
+      }
+      const legacy = await this.readLegacyJsonSettings();
+      return legacy ?? createDefaultAppSettings();
+    }
+    return (await this.readLegacyJsonSettings()) ?? createDefaultAppSettings();
+  }
+
+  private async writeSettingsUnlocked(next: AppSettingsDiskState): Promise<void> {
+    if (this.configFilePath) {
+      const existing = await readConfigToml(this.configFilePath);
+      const sections = mergeServerTomlSections(this.tomlSections, existing);
+      const text = formatConfigToml(sections, next);
+      await atomicWriteTextSameDir(this.configFilePath, text);
+      return;
+    }
+    await atomicWriteJson(this.dataRoot, settingsPath(this.dataRoot), next);
   }
 
   async readSettings(): Promise<AppSettingsDiskState> {
@@ -279,7 +332,7 @@ export class NovelStore {
           readerPrefs: sanitizeReaderPreferences(readerPrefs),
           readerPrefsUpdatedAt: updatedAt,
         };
-        await atomicWriteJson(this.dataRoot, settingsPath(this.dataRoot), next);
+        await this.writeSettingsUnlocked(next);
         return {
           readerPrefs: next.readerPrefs,
           readerPrefsUpdatedAt: next.readerPrefsUpdatedAt,
@@ -302,7 +355,7 @@ export class NovelStore {
         sync: mergeDefined(current.sync, patch.sync),
         ui: mergeDefined(current.ui, patch.ui),
       };
-      await atomicWriteJson(this.dataRoot, settingsPath(this.dataRoot), next);
+      await this.writeSettingsUnlocked(next);
       return next;
     });
   }
