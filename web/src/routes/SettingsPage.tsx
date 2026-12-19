@@ -2,6 +2,7 @@
 // .env auth status, sync/rate limits, theme + library defaults, local folders,
 // custom reader fonts, and SQLite cache maintenance.
 
+import { RefreshCw, Trash2, Upload } from "lucide-solid";
 import { For, Show, createSignal, onMount } from "solid-js";
 import type {
   RebuildStateSnapshotDto,
@@ -1066,9 +1067,17 @@ export function SettingsPage() {
                     onClick={() =>
                       void removeFont(font.id, font.familyName)}
                     disabled={fontBusyId() !== null || uploadingFont()}
-                    class="shrink-0 px-2 py-1 text-[11px] text-[var(--ink-muted)] transition-colors hover:bg-[var(--bg-surface)] hover:text-[var(--ink-sakura)] disabled:opacity-40"
+                    class="inline-flex shrink-0 items-center gap-1 px-2 py-1 text-[11px] text-[var(--ink-muted)] transition-colors hover:bg-[var(--bg-surface)] hover:text-[var(--ink-sakura)] disabled:opacity-40"
                   >
-                    {fontBusyId() === font.id ? "删除中…" : "删除"}
+                    <Trash2
+                      size={13}
+                      strokeWidth={1.5}
+                      class="shrink-0"
+                      aria-hidden="true"
+                    />
+                    <span>
+                      {fontBusyId() === font.id ? "删除中…" : "删除"}
+                    </span>
                   </button>
                 </div>
               )}
@@ -1112,9 +1121,15 @@ export function SettingsPage() {
           <button
             type="submit"
             disabled={uploadingFont() || !selectedFontFile()}
-            class="h-8 bg-[var(--ink-primary)] px-3 text-[12px] text-[var(--bg-canvas)] transition-opacity hover:opacity-85 disabled:opacity-40"
+            class="inline-flex h-8 items-center justify-center gap-1.5 bg-[var(--ink-primary)] px-3 text-[12px] text-[var(--bg-canvas)] transition-opacity hover:opacity-85 disabled:opacity-40"
           >
-            {uploadingFont() ? "上传中…" : "上传字体"}
+            <Upload
+              size={13}
+              strokeWidth={1.5}
+              class="shrink-0"
+              aria-hidden="true"
+            />
+            <span>{uploadingFont() ? "上传中…" : "上传字体"}</span>
           </button>
         </form>
 
@@ -1236,9 +1251,15 @@ export function SettingsPage() {
             type="button"
             onClick={() => void runReconcile()}
             disabled={reconciling()}
-            class="border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3 py-1.5 text-[12px] text-[var(--ink-primary)] transition-colors hover:bg-[var(--bg-subtle)] disabled:opacity-50"
+            class="inline-flex items-center gap-1.5 border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3 py-1.5 text-[12px] text-[var(--ink-primary)] transition-colors hover:bg-[var(--bg-subtle)] disabled:opacity-50"
           >
-            {reconciling() ? "校准中…" : "增量校准索引"}
+            <RefreshCw
+              size={13}
+              strokeWidth={1.5}
+              class="shrink-0"
+              aria-hidden="true"
+            />
+            <span>{reconciling() ? "校准中…" : "增量校准索引"}</span>
           </button>
           <Show when={reconcileResult()}>
             {(result) => (
@@ -1258,9 +1279,15 @@ export function SettingsPage() {
                   setDataError(null);
                 }}
                 disabled={rebuilding()}
-                class="border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3 py-1.5 text-[12px] text-[var(--ink-primary)] transition-colors hover:bg-[var(--bg-subtle)] disabled:opacity-50"
+                class="inline-flex items-center gap-1.5 border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3 py-1.5 text-[12px] text-[var(--ink-primary)] transition-colors hover:bg-[var(--bg-subtle)] disabled:opacity-50"
               >
-                完全重建 SQLite 缓存
+                <RefreshCw
+                  size={13}
+                  strokeWidth={1.5}
+                  class="shrink-0"
+                  aria-hidden="true"
+                />
+                <span>完全重建 SQLite 缓存</span>
               </button>
             }
           >

@@ -18,8 +18,11 @@ import type {
   RebuildStateSnapshotDto,
   SettingsResponse,
   SettingsUpdateRequest,
+  SyncRetryDismissRequest,
+  SyncRetryRequest,
   SyncStateSnapshotDto,
   SyncTriggerRequest,
+  SyncTriggerResponse,
   SystemInfoDto,
 } from "@shared/api.ts";
 import type {
@@ -27,6 +30,7 @@ import type {
   FontInfo,
   LangKey,
   ReadingProgress,
+  SyncLane,
   TxtSplitPreset,
 } from "@shared/models.ts";
 
@@ -390,25 +394,47 @@ export const api = {
     return request<SyncStateSnapshotDto>("/api/sync/status");
   },
 
-  triggerSync(
-    req: SyncTriggerRequest,
-  ): Promise<{ status: "started" | "queued" | "coalesced"; jobId: string }> {
-    return jsonRequest<{
-      status: "started" | "queued" | "coalesced";
-      jobId: string;
-    }>("POST", "/api/sync/trigger", req);
+  triggerSync(req: SyncTriggerRequest): Promise<SyncTriggerResponse> {
+    return jsonRequest<SyncTriggerResponse>("POST", "/api/sync/trigger", req);
   },
 
-  pauseSync(): Promise<{ ok: boolean }> {
+  pauseSync(lane?: SyncLane): Promise<{ ok: boolean }> {
+    if (lane) {
+      return jsonRequest<{ ok: boolean }>("POST", "/api/sync/pause", { lane });
+    }
     return request<{ ok: boolean }>("/api/sync/pause", { method: "POST" });
   },
 
-  resumeSync(): Promise<{ ok: boolean }> {
+  resumeSync(lane?: SyncLane): Promise<{ ok: boolean }> {
+    if (lane) {
+      return jsonRequest<{ ok: boolean }>("POST", "/api/sync/resume", { lane });
+    }
     return request<{ ok: boolean }>("/api/sync/resume", { method: "POST" });
   },
 
-  cancelSync(): Promise<{ ok: boolean }> {
+  cancelSync(lane?: SyncLane): Promise<{ ok: boolean }> {
+    if (lane) {
+      return jsonRequest<{ ok: boolean }>("POST", "/api/sync/cancel", { lane });
+    }
     return request<{ ok: boolean }>("/api/sync/cancel", { method: "POST" });
+  },
+
+  retryManualSync(req?: SyncRetryRequest): Promise<SyncTriggerResponse> {
+    return jsonRequest<SyncTriggerResponse>(
+      "POST",
+      "/api/sync/retry",
+      req ?? {},
+    );
+  },
+
+  dismissManualRetry(
+    req?: SyncRetryDismissRequest,
+  ): Promise<{ removed: number }> {
+    return jsonRequest<{ removed: number }>(
+      "POST",
+      "/api/sync/retry/dismiss",
+      req ?? {},
+    );
   },
 
   // -------------------------------------------------------------------------

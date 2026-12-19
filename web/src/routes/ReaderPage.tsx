@@ -30,6 +30,11 @@ import {
   type ReaderRelocateInfo,
   type TapZone,
 } from "../reader/reader_controller.ts";
+import {
+  computeEpubRangeTicks,
+  computeManifestRangeTicks,
+  decimateRangeTicks,
+} from "../reader/range_ticks.ts";
 import ReaderTopBar from "../components/reader/ReaderTopBar.tsx";
 import ReaderBottomBar, {
   type UndoJumpState,
@@ -199,6 +204,7 @@ export function ReaderPage() {
           title: zh || jp || `第 ${sec.sectionIndex + 1} 节`,
           titleJp: sec.titleJp ?? null,
           volumeTitle: sec.volumeTitle ?? null,
+          volumeCoverUrl: sec.volumeCoverUrl ?? null,
           hasSakura: sec.hasSakura,
           hasGpt: sec.hasGpt,
           hasJp: sec.hasJp,
@@ -226,6 +232,33 @@ export function ReaderPage() {
     const index = currentSectionIndex();
     return items.find((item) => item.sectionIndex === index) ?? null;
   });
+
+  const tocTitleMap = createMemo(() => {
+    const map = new Map<number, string>();
+    for (const item of tocItems()) {
+      const title = typeof item.title === "string" ? item.title.trim() : "";
+      if (title.length > 0 && !map.has(item.sectionIndex)) {
+        map.set(item.sectionIndex, title);
+      }
+    }
+    return map;
+  });
+
+  const rawRangeTicks = createMemo(() => {
+    const m = manifest();
+    if (!m) return [];
+    if (m.readerType === "chapter-jsonl") {
+      return computeManifestRangeTicks(m.sections ?? []);
+    }
+    if (m.readerType === "epub") {
+      if (!bookReady()) return [];
+      const fractions = controller?.getSectionFractions() ?? [];
+      return computeEpubRangeTicks(fractions, tocTitleMap());
+    }
+    return [];
+  });
+
+  const rangeTicks = createMemo(() => decimateRangeTicks(rawRangeTicks()));
 
   const sectionCount = createMemo(() => {
     const m = manifest();
@@ -1041,6 +1074,8 @@ export function ReaderPage() {
         hasNextSection={hasNextSection()}
         adjacentVolumes={manifest()?.adjacentVolumes ?? null}
         undoJump={undoJump()}
+        ticks={rangeTicks()}
+        rawTicks={rawRangeTicks()}
         onPrevSection={goPrevSection}
         onNextSection={goNextSection}
         onScrubFraction={handleScrubFraction}

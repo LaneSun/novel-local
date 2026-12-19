@@ -2,6 +2,13 @@
 // filter rows, and borderless list / grid book layouts.
 
 import {
+  LayoutGrid,
+  List,
+  RefreshCw,
+  Search,
+  X,
+} from "lucide-solid";
+import {
   For,
   Show,
   createEffect,
@@ -215,6 +222,12 @@ export function LibraryPage() {
       <div class="flex flex-col gap-3 border-b border-[var(--border-hairline)] pb-4">
         <div class="flex flex-wrap items-center gap-2.5">
           <div class="relative min-w-0 flex-1 basis-[240px]">
+            <Search
+              size={14}
+              strokeWidth={1.5}
+              class="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 shrink-0 text-[var(--ink-muted)]"
+              aria-hidden="true"
+            />
             <input
               ref={searchInput}
               type="text"
@@ -230,7 +243,7 @@ export function LibraryPage() {
               placeholder="搜索书名、作者、标签…"
               aria-label="搜索书库"
               autocomplete="off"
-              class="h-9 w-full border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3 pr-9 text-[13px] text-[var(--ink-primary)] outline-none placeholder:text-[var(--ink-muted)] focus:border-[var(--ink-primary)]"
+              class="h-9 w-full border border-[var(--border-hairline)] bg-[var(--bg-surface)] pl-8 pr-9 text-[13px] text-[var(--ink-primary)] outline-none placeholder:text-[var(--ink-muted)] focus:border-[var(--ink-primary)]"
             />
             <Show when={library.query().length > 0}>
               <button
@@ -239,11 +252,16 @@ export function LibraryPage() {
                   library.setQuery("");
                   searchInput?.focus();
                 }}
-                class="absolute right-1 top-1/2 -translate-y-1/2 px-2 py-1 text-[14px] leading-none text-[var(--ink-muted)] transition-colors hover:text-[var(--ink-primary)]"
+                class="absolute right-1 top-1/2 inline-flex h-7 w-7 -translate-y-1/2 items-center justify-center text-[var(--ink-muted)] transition-colors hover:text-[var(--ink-primary)]"
                 aria-label="清除搜索"
                 title="清除搜索"
               >
-                ×
+                <X
+                  size={14}
+                  strokeWidth={1.5}
+                  class="shrink-0"
+                  aria-hidden="true"
+                />
               </button>
             </Show>
           </div>
@@ -271,25 +289,37 @@ export function LibraryPage() {
               type="button"
               onClick={() => library.setViewMode("list")}
               aria-pressed={library.viewMode() === "list"}
-              class={`h-9 px-3 text-[12px] transition-colors ${
+              class={`inline-flex h-9 items-center justify-center gap-1.5 px-3 text-[12px] transition-colors ${
                 library.viewMode() === "list"
                   ? activeChipClass
                   : idleChipClass
               }`}
             >
-              列表
+              <List
+                size={14}
+                strokeWidth={1.5}
+                class="shrink-0"
+                aria-hidden="true"
+              />
+              <span>列表</span>
             </button>
             <button
               type="button"
               onClick={() => library.setViewMode("grid")}
               aria-pressed={library.viewMode() === "grid"}
-              class={`h-9 border-l border-[var(--border-hairline)] px-3 text-[12px] transition-colors ${
+              class={`inline-flex h-9 items-center justify-center gap-1.5 border-l border-[var(--border-hairline)] px-3 text-[12px] transition-colors ${
                 library.viewMode() === "grid"
                   ? activeChipClass
                   : idleChipClass
               }`}
             >
-              封面
+              <LayoutGrid
+                size={14}
+                strokeWidth={1.5}
+                class="shrink-0"
+                aria-hidden="true"
+              />
+              <span>封面</span>
             </button>
           </div>
 
@@ -298,9 +328,15 @@ export function LibraryPage() {
               type="button"
               onClick={() => void runQuickSync("full")}
               disabled={syncing()}
-              class="h-9 whitespace-nowrap bg-[var(--ink-primary)] px-3 text-[12px] text-[var(--bg-canvas)] transition-opacity hover:opacity-85 disabled:opacity-50"
+              class="inline-flex h-9 items-center justify-center gap-1.5 whitespace-nowrap bg-[var(--ink-primary)] px-3 text-[12px] text-[var(--bg-canvas)] transition-opacity hover:opacity-85 disabled:opacity-50"
             >
-              {syncing() ? "同步中…" : "立即同步"}
+              <RefreshCw
+                size={13}
+                strokeWidth={1.5}
+                class="shrink-0"
+                aria-hidden="true"
+              />
+              <span>{syncing() ? "同步中…" : "立即同步"}</span>
             </button>
             <Show when={syncFeedback()}>
               {(message) => (

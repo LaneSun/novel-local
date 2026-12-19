@@ -2,7 +2,19 @@
 // scrubber with live preview while dragging, prev/next chapter controls, and
 // Wenku adjacent-volume links.
 
+import {
+  ArrowLeft,
+  ArrowRight,
+  ChevronLeft,
+  ChevronRight,
+  Undo2,
+} from "lucide-solid";
 import { Show, createSignal } from "solid-js";
+import {
+  lookupTickAtFraction,
+  type EditorialRangeTick,
+} from "../../reader/range_ticks.ts";
+import { EditorialRange } from "../ui/EditorialRange.tsx";
 
 export interface AdjacentVolumes {
   prev: { volumeKey: string; title: string } | null;
@@ -27,6 +39,8 @@ export interface ReaderBottomBarProps {
   hasNextSection: boolean;
   adjacentVolumes?: AdjacentVolumes | null;
   undoJump?: UndoJumpState | null;
+  ticks?: readonly EditorialRangeTick[];
+  rawTicks?: readonly EditorialRangeTick[];
   onPrevSection: () => void;
   onNextSection: () => void;
   onScrubFraction: (fraction: number) => void;
@@ -64,10 +78,26 @@ export function ReaderBottomBar(props: ReaderBottomBarProps) {
   };
 
   const chapterButtonClass =
-    "shrink-0 whitespace-nowrap px-1.5 py-0.5 text-[11px] text-[var(--ink-secondary)] transition-colors hover:bg-[var(--bg-surface)] hover:text-[var(--ink-primary)] disabled:pointer-events-none disabled:opacity-35";
+    "inline-flex shrink-0 items-center gap-0.5 whitespace-nowrap px-1.5 py-0.5 text-[11px] text-[var(--ink-secondary)] transition-colors hover:bg-[var(--bg-surface)] hover:text-[var(--ink-primary)] disabled:pointer-events-none disabled:opacity-35";
 
   const volumeButtonClass =
-    "whitespace-nowrap px-1 py-0.5 text-[11px] text-[var(--ink-secondary)] transition-colors hover:bg-[var(--bg-surface)] hover:text-[var(--ink-primary)]";
+    "inline-flex items-center gap-0.5 whitespace-nowrap px-1 py-0.5 text-[11px] text-[var(--ink-secondary)] transition-colors hover:bg-[var(--bg-surface)] hover:text-[var(--ink-primary)]";
+
+  const scrubPreviewLabel = () => {
+    const frac = scrubValue();
+    if (frac === null) return "";
+    const raw = props.rawTicks ?? props.ticks ?? [];
+    const tick = lookupTickAtFraction(raw, frac);
+    if (!tick) return "预览";
+    const vol = typeof tick.volumeTitle === "string"
+      ? tick.volumeTitle.trim()
+      : "";
+    const label = typeof tick.label === "string" ? tick.label.trim() : "";
+    const body = vol && label && label !== vol
+      ? `${vol} · ${label}`
+      : (label || vol);
+    return body ? `预览 · ${body}` : "预览";
+  };
 
   return (
     <footer
@@ -85,10 +115,16 @@ export function ReaderBottomBar(props: ReaderBottomBarProps) {
           <button
             type="button"
             onClick={() => props.onUndoJump?.()}
-            class="block w-full truncate border-b border-[var(--border-hairline)] px-4 py-1.5 text-left text-[11px] text-[var(--ink-secondary)] transition-colors hover:bg-[var(--bg-surface)] hover:text-[var(--ink-primary)] sm:px-6"
+            class="flex w-full items-center gap-1.5 truncate border-b border-[var(--border-hairline)] px-4 py-1.5 text-left text-[11px] text-[var(--ink-secondary)] transition-colors hover:bg-[var(--bg-surface)] hover:text-[var(--ink-primary)] sm:px-6"
             title={`返回原位置：${undo().label}`}
           >
-            ↩ 返回原位置（{undo().label}）
+            <Undo2
+              size={13}
+              strokeWidth={1.5}
+              class="shrink-0"
+              aria-hidden="true"
+            />
+            <span class="truncate">返回原位置（{undo().label}）</span>
           </button>
         )}
       </Show>
@@ -96,7 +132,7 @@ export function ReaderBottomBar(props: ReaderBottomBarProps) {
       <div class="mx-auto w-full max-w-[1080px] px-3 pb-2 pt-2 sm:px-6">
         <div class="flex items-center justify-between gap-3">
           <span class="min-w-0 flex-1 truncate text-[11px] text-[var(--ink-secondary)]">
-            {props.chapterLabel}
+            {scrubValue() !== null ? scrubPreviewLabel() : props.chapterLabel}
           </span>
           <span class="shrink-0 whitespace-nowrap tabular-nums text-[11px]">
             <Show
@@ -120,29 +156,33 @@ export function ReaderBottomBar(props: ReaderBottomBarProps) {
             class={chapterButtonClass}
             title="上一章 ([)"
           >
-            ‹ 上一章
+            <ChevronLeft
+              size={14}
+              strokeWidth={1.5}
+              class="shrink-0"
+              aria-hidden="true"
+            />
+            上一章
           </button>
-          <input
-            type="range"
-            min="0"
-            max="1000"
-            step="1"
+          <EditorialRange
+            min={0}
+            max={1000}
+            step={1}
             value={rangeValue()}
-            aria-label="阅读进度"
-            aria-valuetext={`${displayPercent()}%`}
-            onInput={(e) => {
-              const raw = Number(e.currentTarget.value);
+            ticks={props.ticks}
+            ariaLabel="阅读进度"
+            ariaValueText={`${displayPercent()}%`}
+            onInput={(raw) => {
               if (!Number.isFinite(raw)) return;
               setScrubValue(clamp01(raw / 1000));
             }}
-            onChange={(e) => {
-              const raw = Number(e.currentTarget.value);
+            onChange={(raw) => {
               setScrubValue(null);
               if (!Number.isFinite(raw)) return;
               props.onScrubFraction(clamp01(raw / 1000));
             }}
             onBlur={() => setScrubValue(null)}
-            class="min-w-0 flex-1 cursor-pointer accent-[var(--ink-primary)]"
+            class="min-w-0 flex-1"
           />
           <button
             type="button"
@@ -151,7 +191,13 @@ export function ReaderBottomBar(props: ReaderBottomBarProps) {
             class={chapterButtonClass}
             title="下一章 (])"
           >
-            下一章 ›
+            下一章
+            <ChevronRight
+              size={14}
+              strokeWidth={1.5}
+              class="shrink-0"
+              aria-hidden="true"
+            />
           </button>
         </div>
 
@@ -167,7 +213,13 @@ export function ReaderBottomBar(props: ReaderBottomBarProps) {
                     title={prev().title}
                     class={volumeButtonClass}
                   >
-                    ← 上一卷
+                    <ArrowLeft
+                      size={13}
+                      strokeWidth={1.5}
+                      class="shrink-0"
+                      aria-hidden="true"
+                    />
+                    上一卷
                   </button>
                 )}
               </Show>
@@ -179,7 +231,13 @@ export function ReaderBottomBar(props: ReaderBottomBarProps) {
                     title={next().title}
                     class={volumeButtonClass}
                   >
-                    下一卷 →
+                    下一卷
+                    <ArrowRight
+                      size={13}
+                      strokeWidth={1.5}
+                      class="shrink-0"
+                      aria-hidden="true"
+                    />
                   </button>
                 )}
               </Show>

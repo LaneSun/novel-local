@@ -8,10 +8,13 @@ import type {
   RebuildStateSnapshotDto,
   SyncJobSummaryDto,
   SyncLogEntryDto,
+  SyncRetryDismissRequest,
+  SyncRetryRequest,
   SyncStateSnapshotDto,
   SyncTriggerRequest,
+  SyncTriggerResponse,
 } from "@shared/api.ts";
-import type { SyncRunRecord } from "@shared/models.ts";
+import type { SyncLane, SyncRunRecord } from "@shared/models.ts";
 import type { ServerSseEvent } from "@shared/sse.ts";
 import { api } from "../lib/api_client.ts";
 
@@ -43,23 +46,47 @@ let visibilityBound = false;
 let nextLocalLogId = -1;
 
 function emptySyncSnapshot(): SyncStateSnapshotDto {
-  return {
-    activeJob: null,
-    queue: [],
-    schedule: {
-      enabled: false,
-      intervalHours: 24,
-      lastRunAt: null,
-      nextRunAt: null,
-    },
-    recentLogs: [],
-    history: [],
-  };
+  return normalizeSyncSnapshot(null);
 }
 
 function capLogs(logs: SyncLogEntryDto[]): SyncLogEntryDto[] {
   if (logs.length <= MAX_RECENT_LOGS) return logs;
   return logs.slice(logs.length - MAX_RECENT_LOGS);
+}
+
+function normalizeSyncSnapshot(
+  snapshot: Partial<SyncStateSnapshotDto> | null | undefined,
+): SyncStateSnapshotDto {
+  const lanes = {
+    web: snapshot?.lanes?.web ?? {
+      lane: "web" as const,
+      activeJob: null,
+      queue: [],
+    },
+    wenku: snapshot?.lanes?.wenku ?? {
+      lane: "wenku" as const,
+      activeJob: null,
+      queue: [],
+    },
+  };
+  const queue = snapshot?.queue ??
+    [...lanes.web.queue, ...lanes.wenku.queue];
+  return {
+    activeJob: snapshot?.activeJob ?? lanes.web.activeJob ??
+      lanes.wenku.activeJob ?? null,
+    queue,
+    lanes,
+    autoRetryQueue: snapshot?.autoRetryQueue ?? [],
+    manualRetryQueue: snapshot?.manualRetryQueue ?? [],
+    schedule: snapshot?.schedule ?? {
+      enabled: false,
+      intervalHours: 24,
+      lastRunAt: null,
+      nextRunAt: null,
+    },
+    recentLogs: capLogs(snapshot?.recentLogs ?? []),
+    history: snapshot?.history ?? [],
+  };
 }
 
 function appendLog(
@@ -96,6 +123,7 @@ function runRecordFromJob(
       : terminalStatus;
   return {
     jobId: job.jobId,
+    lane: job.lane,
     scope: job.scope,
     trigger: job.trigger,
     startedAt: job.startedAt,
@@ -114,12 +142,7 @@ function handleServerEvent(event: ServerSseEvent): void {
   switch (event.type) {
     case "system.snapshot": {
       setAuth(event.auth);
-      setSync({
-        ...event.sync,
-        queue: event.sync.queue ?? [],
-        recentLogs: capLogs(event.sync.recentLogs ?? []),
-        history: event.sync.history ?? [],
-      });
+      setSync(normalizeSyncSnapshot(event.sync));
       setRebuild(event.rebuild);
       reconnectAttempt = 0;
       return;
@@ -141,13 +164,57 @@ function handleServerEvent(event: ServerSseEvent): void {
         event.type === "sync.job_failed" ||
         event.type === "sync.job_cancelled";
       setSync((prev) => {
-        const base = prev ?? emptySyncSnapshot();
-        const queue = event.queue ?? [];
+        const base = normalizeSyncSnapshot(prev);
+        const nextLanes: SyncStateSnapshotDto["lanes"] = event.lanes
+          ? {
+            web: {
+              lane: "web",
+              activeJob: event.lanes.web.activeJob ?? null,
+              queue: event.lanes.web.queue ?? [],
+            },
+            wenku: {
+              lane: "wenku",
+              activeJob: event.lanes.wenku.activeJob ?? null,
+              queue: event.lanes.wenku.queue ?? [],
+            },
+          }
+          : (() => {
+            const targetLane: SyncLane = event.lane ?? event.job.lane ?? "web";
+            const currentLane = base.lanes[targetLane];
+            const laneQueue = (event.queue ?? []).filter((item) =>
+              (item.lane ?? targetLane) === targetLane
+            );
+            let nextActiveJob: SyncJobSummaryDto | null;
+            if (isTerminal) {
+              nextActiveJob = currentLane.activeJob &&
+                  currentLane.activeJob.jobId !== event.job.jobId
+                ? currentLane.activeJob
+                : null;
+            } else if (
+              event.type === "sync.job_queued" &&
+              event.job.status !== "running"
+            ) {
+              nextActiveJob = currentLane.activeJob;
+            } else {
+              nextActiveJob = event.job;
+            }
+            return {
+              ...base.lanes,
+              [targetLane]: {
+                ...currentLane,
+                lane: targetLane,
+                activeJob: nextActiveJob,
+                queue: laneQueue,
+              },
+            };
+          })();
+        const activeJob = nextLanes.web.activeJob ??
+          nextLanes.wenku.activeJob ?? null;
+        const queue = event.queue ?? [
+          ...nextLanes.web.queue,
+          ...nextLanes.wenku.queue,
+        ];
         if (isTerminal) {
-          const activeJob = base.activeJob &&
-              base.activeJob.jobId !== event.job.jobId
-            ? base.activeJob
-            : null;
           const terminalStatus: SyncRunRecord["status"] =
             event.type === "sync.job_completed"
               ? "completed"
@@ -161,32 +228,46 @@ function handleServerEvent(event: ServerSseEvent): void {
           );
           const history = [
             record,
-            ...(base.history ?? []).filter((item) =>
-              item.jobId !== record.jobId
-            ),
+            ...base.history.filter((item) => item.jobId !== record.jobId),
           ].slice(0, MAX_HISTORY);
-          return { ...base, activeJob, queue, history };
+          return { ...base, lanes: nextLanes, activeJob, queue, history };
         }
-
-        if (event.type === "sync.job_queued") {
-          const activeJob = base.activeJob ??
-            (event.job.status === "running" ? event.job : null);
-          return { ...base, activeJob, queue };
-        }
-
-        // started / paused / resumed
-        return { ...base, activeJob: event.job, queue };
+        return { ...base, lanes: nextLanes, activeJob, queue };
       });
       return;
     }
 
     case "sync.phase_changed": {
       setSync((prev) => {
-        if (!prev?.activeJob) return prev;
-        if (prev.activeJob.jobId !== event.jobId) return prev;
+        const base = normalizeSyncSnapshot(prev);
+        const updateJob = (
+          job: SyncJobSummaryDto | null,
+          lane: SyncLane,
+        ): SyncJobSummaryDto | null => {
+          if (!job || job.jobId !== event.jobId) return job;
+          if (event.lane && event.lane !== lane) return job;
+          return { ...job, phase: event.phase };
+        };
+        const nextWebActive = updateJob(base.lanes.web.activeJob, "web");
+        const nextWenkuActive = updateJob(base.lanes.wenku.activeJob, "wenku");
+        const nextTopActive = base.activeJob &&
+            base.activeJob.jobId === event.jobId
+          ? { ...base.activeJob, phase: event.phase }
+          : base.activeJob;
+        if (
+          nextWebActive === base.lanes.web.activeJob &&
+          nextWenkuActive === base.lanes.wenku.activeJob &&
+          nextTopActive === base.activeJob
+        ) {
+          return prev;
+        }
         return {
-          ...prev,
-          activeJob: { ...prev.activeJob, phase: event.phase },
+          ...base,
+          activeJob: nextTopActive,
+          lanes: {
+            web: { ...base.lanes.web, activeJob: nextWebActive },
+            wenku: { ...base.lanes.wenku, activeJob: nextWenkuActive },
+          },
         };
       });
       return;
@@ -194,12 +275,13 @@ function handleServerEvent(event: ServerSseEvent): void {
 
     case "sync.book_progress": {
       setSync((prev) => {
-        if (!prev?.activeJob) return prev;
-        if (prev.activeJob.jobId !== event.jobId) return prev;
-        return {
-          ...prev,
-          activeJob: {
-            ...prev.activeJob,
+        const base = normalizeSyncSnapshot(prev);
+        const updateJob = (
+          job: SyncJobSummaryDto | null,
+        ): SyncJobSummaryDto | null => {
+          if (!job || job.jobId !== event.jobId) return job;
+          return {
+            ...job,
             booksChecked: event.booksChecked,
             booksTotal: event.booksTotal,
             currentBookKey: event.bookKey,
@@ -207,9 +289,36 @@ function handleServerEvent(event: ServerSseEvent): void {
             currentBookStage: event.stage,
             currentUnitDone: event.completedUnits,
             currentUnitTotal: event.totalUnits,
+          };
+        };
+        const nextWebActive = updateJob(base.lanes.web.activeJob);
+        const nextWenkuActive = updateJob(base.lanes.wenku.activeJob);
+        const nextTopActive = updateJob(base.activeJob);
+        if (
+          nextWebActive === base.lanes.web.activeJob &&
+          nextWenkuActive === base.lanes.wenku.activeJob &&
+          nextTopActive === base.activeJob
+        ) {
+          return prev;
+        }
+        return {
+          ...base,
+          activeJob: nextTopActive,
+          lanes: {
+            web: { ...base.lanes.web, activeJob: nextWebActive },
+            wenku: { ...base.lanes.wenku, activeJob: nextWenkuActive },
           },
         };
       });
+      return;
+    }
+
+    case "sync.retry_updated": {
+      setSync((prev) => ({
+        ...normalizeSyncSnapshot(prev),
+        autoRetryQueue: event.autoRetryQueue ?? [],
+        manualRetryQueue: event.manualRetryQueue ?? [],
+      }));
       return;
     }
 
@@ -422,13 +531,7 @@ async function refreshSnapshots(): Promise<void> {
     setAuth(authResult.value);
   }
   if (syncResult.status === "fulfilled") {
-    const snapshot = syncResult.value;
-    setSync({
-      ...snapshot,
-      queue: snapshot.queue ?? [],
-      recentLogs: capLogs(snapshot.recentLogs ?? []),
-      history: snapshot.history ?? [],
-    });
+    setSync(normalizeSyncSnapshot(syncResult.value));
   }
   if (systemResult.status === "fulfilled") {
     setRebuild(systemResult.value.rebuild);
@@ -444,27 +547,43 @@ function onBookUpdated(listener: BookUpdatedListener): () => void {
 
 async function triggerSync(
   req: SyncTriggerRequest,
-): Promise<{ status: "started" | "queued" | "coalesced"; jobId: string }> {
+): Promise<SyncTriggerResponse> {
   const res = await api.triggerSync(req);
   void refreshSnapshots();
   return res;
 }
 
-async function pauseSync(): Promise<{ ok: boolean }> {
-  const res = await api.pauseSync();
+async function pauseSync(lane?: SyncLane): Promise<{ ok: boolean }> {
+  const res = await api.pauseSync(lane);
   if (res.ok) void refreshSnapshots();
   return res;
 }
 
-async function resumeSync(): Promise<{ ok: boolean }> {
-  const res = await api.resumeSync();
+async function resumeSync(lane?: SyncLane): Promise<{ ok: boolean }> {
+  const res = await api.resumeSync(lane);
   if (res.ok) void refreshSnapshots();
   return res;
 }
 
-async function cancelSync(): Promise<{ ok: boolean }> {
-  const res = await api.cancelSync();
+async function cancelSync(lane?: SyncLane): Promise<{ ok: boolean }> {
+  const res = await api.cancelSync(lane);
   if (res.ok) void refreshSnapshots();
+  return res;
+}
+
+async function retryManualSync(
+  req?: SyncRetryRequest,
+): Promise<SyncTriggerResponse> {
+  const res = await api.retryManualSync(req);
+  void refreshSnapshots();
+  return res;
+}
+
+async function dismissManualRetry(
+  req?: SyncRetryDismissRequest,
+): Promise<{ removed: number }> {
+  const res = await api.dismissManualRetry(req);
+  void refreshSnapshots();
   return res;
 }
 
@@ -479,6 +598,18 @@ const syncStore = {
   sync,
   rebuild,
   connected,
+  webLane: () => sync()?.lanes?.web ?? {
+    lane: "web" as const,
+    activeJob: null,
+    queue: [],
+  },
+  wenkuLane: () => sync()?.lanes?.wenku ?? {
+    lane: "wenku" as const,
+    activeJob: null,
+    queue: [],
+  },
+  autoRetryQueue: () => sync()?.autoRetryQueue ?? [],
+  manualRetryQueue: () => sync()?.manualRetryQueue ?? [],
   connect,
   disconnect,
   refreshSnapshots,
@@ -487,6 +618,8 @@ const syncStore = {
   pauseSync,
   resumeSync,
   cancelSync,
+  retryManualSync,
+  dismissManualRetry,
   reloadAuth,
 };
 

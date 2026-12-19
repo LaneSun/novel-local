@@ -3,6 +3,16 @@
 
 import { A, useNavigate, useParams } from "@solidjs/router";
 import {
+  ArrowDown,
+  ArrowLeft,
+  ArrowUp,
+  BookOpen,
+  ChevronDown,
+  ChevronUp,
+  RefreshCw,
+  Trash2,
+} from "lucide-solid";
+import {
   For,
   Show,
   createEffect,
@@ -13,6 +23,7 @@ import {
 } from "solid-js";
 import type {
   BookDetailDto,
+  BookVolumeGroupDto,
   SyncMode,
   WebTocEntryDto,
   WenkuVolumeDto,
@@ -152,6 +163,266 @@ function splitTags(raw: string): string[] {
 }
 
 // ---------------------------------------------------------------------------
+// Web TOC chapter rows & volume groups
+// ---------------------------------------------------------------------------
+
+function webChapterNumber(entry: WebTocEntryDto): string {
+  const number = (entry.sectionIndex ?? entry.tocIndex) + 1;
+  return String(number).padStart(3, "0");
+}
+
+function webChapterInner(entry: WebTocEntryDto) {
+  return (
+    <>
+      <span class="w-10 shrink-0 text-right text-[11px] tabular-nums text-[var(--ink-muted)]">
+        {webChapterNumber(entry)}
+      </span>
+      <span class="min-w-0 flex-1">
+        <span class="block truncate text-[var(--ink-primary)]">
+          {entry.titleZh || entry.titleJp ||
+            `第 ${(entry.sectionIndex ?? entry.tocIndex) + 1} 节`}
+        </span>
+        <Show
+          when={entry.titleZh && entry.titleJp &&
+            entry.titleZh !== entry.titleJp}
+        >
+          <span class="block truncate text-[11px] text-[var(--ink-muted)]">
+            {entry.titleJp}
+          </span>
+        </Show>
+      </span>
+      <span class="flex shrink-0 items-center gap-1.5 text-[11px] tabular-nums">
+        <Show
+          when={entry.downloaded}
+          fallback={
+            <span class="text-[var(--ink-muted)]">未下载</span>
+          }
+        >
+          <Show when={entry.hasSakura}>
+            <span
+              style={{ color: "var(--ink-sakura)" }}
+              title="含 Sakura 译文"
+            >
+              S
+            </span>
+          </Show>
+          <Show when={entry.hasGpt}>
+            <span style={{ color: "var(--ink-gpt)" }} title="含 GPT 译文">
+              G
+            </span>
+          </Show>
+          <Show when={entry.hasJp}>
+            <span class="text-[var(--ink-muted)]" title="含日文原文">
+              原
+            </span>
+          </Show>
+        </Show>
+      </span>
+    </>
+  );
+}
+
+function isWebEntryCurrent(
+  entry: WebTocEntryDto,
+  chapterId: string | null,
+  sectionIndex: number | null,
+): boolean {
+  if (chapterId && entry.chapterId) {
+    return entry.chapterId === chapterId;
+  }
+  if (entry.sectionIndex !== null && sectionIndex !== null) {
+    return entry.sectionIndex === sectionIndex &&
+      (!chapterId || !entry.chapterId);
+  }
+  return false;
+}
+
+function WebChapterRow(props: {
+  entry: WebTocEntryDto;
+  href: string | null;
+  current: boolean;
+}) {
+  const rowClass = () =>
+    `flex items-center gap-3 border-b border-l-2 border-[var(--border-hairline)] px-2 py-2.5 text-[12px] transition-colors ${
+      props.current
+        ? "border-l-[var(--ink-primary)] bg-[var(--bg-surface)]"
+        : "border-l-transparent hover:bg-[var(--bg-surface)]"
+    } ${props.entry.downloaded ? "" : "opacity-55"}`;
+
+  return (
+    <Show
+      when={props.entry.downloaded && props.href}
+      fallback={
+        <div class={rowClass()}>{webChapterInner(props.entry)}</div>
+      }
+    >
+      <A
+        href={props.href ?? "#"}
+        class={rowClass()}
+        aria-current={props.current ? "true" : undefined}
+      >
+        {webChapterInner(props.entry)}
+      </A>
+    </Show>
+  );
+}
+
+function WebVolumeGroup(props: {
+  volume: BookVolumeGroupDto;
+  chapters: WebTocEntryDto[];
+  defaultOpen: boolean;
+  currentChapterId: string | null;
+  currentSectionIndex: number | null;
+  readHref: (sectionIndex: number, chapterId?: string | null) => string;
+}) {
+  const [open, setOpen] = createSignal(props.defaultOpen);
+  const [coverFailed, setCoverFailed] = createSignal(false);
+
+  const volume = () => props.volume;
+  const headline = () =>
+    (volume().titleZh || "").trim() || volume().title || volume().volumeKey;
+  const secondaryTitle = () => {
+    const title = (volume().title ?? "").trim();
+    return title && title !== headline() ? title : null;
+  };
+  const firstDownloaded = () =>
+    props.chapters.find((entry) =>
+      entry.downloaded && entry.sectionIndex !== null
+    ) ?? null;
+  const isCurrent = (entry: WebTocEntryDto) =>
+    isWebEntryCurrent(
+      entry,
+      props.currentChapterId,
+      props.currentSectionIndex,
+    );
+
+  return (
+    <li class="border-b border-[var(--border-hairline)] last:border-b-0">
+      <div class="flex items-start gap-3 py-3">
+        <Show
+          when={volume().hasCover && volume().coverUrl && !coverFailed()}
+        >
+          <div class="aspect-[2/3] h-[60px] w-[40px] shrink-0 overflow-hidden bg-[var(--bg-surface)]">
+            <img
+              src={volume().coverUrl ?? ""}
+              alt=""
+              loading="lazy"
+              decoding="async"
+              class="h-full w-full object-cover"
+              onError={() => setCoverFailed(true)}
+            />
+          </div>
+        </Show>
+
+        <div class="min-w-0 flex-1">
+          <div class="flex flex-wrap items-start justify-between gap-x-2 gap-y-1">
+            <div class="min-w-0">
+              <h3 class="editorial-title text-[14px] font-medium text-[var(--ink-primary)]">
+                {headline()}
+              </h3>
+              <Show when={secondaryTitle()}>
+                {(title) => (
+                  <p class="mt-0.5 text-[11px] text-[var(--ink-secondary)]">
+                    {title()}
+                  </p>
+                )}
+              </Show>
+            </div>
+            <button
+              type="button"
+              onClick={() => setOpen(!open())}
+              aria-expanded={open()}
+              class="inline-flex shrink-0 items-center gap-1 px-1.5 py-1 text-[11px] text-[var(--ink-secondary)] transition-colors hover:bg-[var(--bg-surface)] hover:text-[var(--ink-primary)]"
+            >
+              <span>{open() ? "收起" : "展开"}</span>
+              <Show
+                when={open()}
+                fallback={
+                  <ChevronDown
+                    size={13}
+                    strokeWidth={1.5}
+                    class="shrink-0"
+                    aria-hidden="true"
+                  />
+                }
+              >
+                <ChevronUp
+                  size={13}
+                  strokeWidth={1.5}
+                  class="shrink-0"
+                  aria-hidden="true"
+                />
+              </Show>
+            </button>
+          </div>
+
+          <div class="mt-1 flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[11px] tabular-nums text-[var(--ink-muted)]">
+            <span>
+              {volume().downloadedCount}/{volume().chapterCount} 章
+            </span>
+            <span style={{ color: "var(--ink-sakura)" }}>
+              Sakura {volume().sakuraCount}
+            </span>
+            <span style={{ color: "var(--ink-gpt)" }}>
+              GPT {volume().gptCount}
+            </span>
+          </div>
+
+          <Show when={firstDownloaded()}>
+            {(entry) => (
+              <div class="mt-2">
+                <A
+                  href={props.readHref(
+                    entry().sectionIndex ?? 0,
+                    entry().chapterId,
+                  )}
+                  class="inline-flex items-center gap-1 bg-[var(--ink-primary)] px-2.5 py-1 text-[11px] text-[var(--bg-canvas)] transition-opacity hover:opacity-85"
+                >
+                  <BookOpen
+                    size={13}
+                    strokeWidth={1.5}
+                    class="shrink-0"
+                    aria-hidden="true"
+                  />
+                  <span>阅读此卷</span>
+                </A>
+              </div>
+            )}
+          </Show>
+        </div>
+      </div>
+
+      <Show when={open()}>
+        <div class="mb-2 border-l border-[var(--border-hairline)] pl-2 sm:ml-12 sm:pl-3">
+          <Show
+            when={props.chapters.length > 0}
+            fallback={
+              <p class="py-2 text-[11px] text-[var(--ink-muted)]">
+                本卷暂无章节
+              </p>
+            }
+          >
+            <div class="flex flex-col">
+              <For each={props.chapters}>
+                {(entry) => (
+                  <WebChapterRow
+                    entry={entry}
+                    current={isCurrent(entry)}
+                    href={entry.downloaded && entry.sectionIndex !== null
+                      ? props.readHref(entry.sectionIndex, entry.chapterId)
+                      : null}
+                  />
+                )}
+              </For>
+            </div>
+          </Show>
+        </div>
+      </Show>
+    </li>
+  );
+}
+
+// ---------------------------------------------------------------------------
 // Wenku volume rows (cover fallback + expandable TOC)
 // ---------------------------------------------------------------------------
 
@@ -187,6 +458,18 @@ function WenkuVolumeRow(props: {
   const [coverFailed, setCoverFailed] = createSignal(false);
   const [tocOpen, setTocOpen] = createSignal(false);
   const volume = () => props.volume;
+  const headline = () =>
+    (volume().titleZh || volume().title || "").trim() || volume().volumeKey;
+  const secondaryTitle = () => {
+    const title = (volume().title ?? "").trim();
+    return title && title !== headline() ? title : null;
+  };
+  const chapterCount = () => {
+    const raw = (volume() as WenkuVolumeDto & { chapterCount?: number })
+      .chapterCount;
+    if (typeof raw === "number" && Number.isFinite(raw)) return raw;
+    return volume().totalCount;
+  };
   const readHref = () =>
     `/read/${encodeURIComponent(props.bookKey)}?volume=${
       encodeURIComponent(volume().volumeKey)
@@ -200,7 +483,7 @@ function WenkuVolumeRow(props: {
           fallback={
             <TypographicCover
               bookKey={props.bookKey}
-              title={volume().title || props.bookTitle}
+              title={volume().titleZh || volume().title || props.bookTitle}
               authors={props.authors}
               kind="wenku"
               compact
@@ -222,37 +505,64 @@ function WenkuVolumeRow(props: {
       <div class="min-w-0 flex-1">
         <div class="flex flex-wrap items-center gap-x-2 gap-y-1">
           <h3 class="editorial-title text-[15px] font-medium text-[var(--ink-primary)]">
-            {volume().title}
+            {headline()}
           </h3>
           <span class="bg-[var(--bg-surface)] px-1.5 py-0.5 text-[10px] uppercase tracking-[0.12em] text-[var(--ink-muted)]">
             {volume().format.toUpperCase()}
           </span>
         </div>
-        <Show when={volume().titleZh && volume().titleZh !== volume().title}>
-          <p class="mt-0.5 text-[12px] text-[var(--ink-secondary)]">
-            {volume().titleZh}
-          </p>
+        <Show when={secondaryTitle()}>
+          {(title) => (
+            <p class="mt-0.5 text-[12px] text-[var(--ink-secondary)]">
+              {title()}
+            </p>
+          )}
         </Show>
         <p class="mt-1.5 text-[11px] tabular-nums text-[var(--ink-muted)]">
-          Sakura {volume().sakuraCount}/{volume().totalCount} · GPT{" "}
-          {volume().gptCount}/{volume().totalCount} · rev {volume().mergeRev}
+          {chapterCount()} 章 · Sakura {volume().sakuraCount}/{volume().totalCount}
+          {" · "}GPT {volume().gptCount}/{volume().totalCount}
+          {" · "}rev {volume().mergeRev}
         </p>
 
         <div class="mt-2 flex flex-wrap items-center gap-2.5 text-[12px]">
           <Show when={volume().status === "ready"}>
             <A
               href={readHref()}
-              class="bg-[var(--ink-primary)] px-3 py-1.5 text-[12px] text-[var(--bg-canvas)] transition-opacity hover:opacity-85"
+              class="inline-flex items-center gap-1 bg-[var(--ink-primary)] px-3 py-1.5 text-[12px] text-[var(--bg-canvas)] transition-opacity hover:opacity-85"
             >
-              阅读此卷
+              <BookOpen
+                size={13}
+                strokeWidth={1.5}
+                class="shrink-0"
+                aria-hidden="true"
+              />
+              <span>阅读此卷</span>
             </A>
             <button
               type="button"
               onClick={() => setTocOpen(!tocOpen())}
               aria-expanded={tocOpen()}
-              class="px-1.5 py-1 text-[12px] text-[var(--ink-secondary)] underline-offset-4 transition-colors hover:text-[var(--ink-primary)] hover:underline"
+              class="inline-flex items-center gap-1 px-1.5 py-1 text-[12px] text-[var(--ink-secondary)] underline-offset-4 transition-colors hover:text-[var(--ink-primary)] hover:underline"
             >
-              目录 ({volume().toc.length})
+              <Show
+                when={tocOpen()}
+                fallback={
+                  <ChevronDown
+                    size={13}
+                    strokeWidth={1.5}
+                    class="shrink-0"
+                    aria-hidden="true"
+                  />
+                }
+              >
+                <ChevronUp
+                  size={13}
+                  strokeWidth={1.5}
+                  class="shrink-0"
+                  aria-hidden="true"
+                />
+              </Show>
+              <span>目录 ({volume().toc.length})</span>
             </button>
           </Show>
           <Show when={volume().status === "untranslated_remote_only"}>
@@ -510,60 +820,46 @@ export function BookDetailPage() {
     return list;
   }
 
-  function webChapterNumber(entry: WebTocEntryDto): string {
-    const number = (entry.sectionIndex ?? entry.tocIndex) + 1;
-    return String(number).padStart(3, "0");
+  const webVolumes = () => detail()?.webVolumes ?? [];
+
+  function webVolumeChapters(volume: BookVolumeGroupDto): WebTocEntryDto[] {
+    return webToc().filter((entry) =>
+      !entry.isHeading &&
+      entry.tocIndex >= volume.startTocIndex &&
+      entry.tocIndex <= volume.endTocIndex
+    );
   }
 
-  function webChapterInner(entry: WebTocEntryDto) {
-    return (
-      <>
-        <span class="w-10 shrink-0 text-right text-[11px] tabular-nums text-[var(--ink-muted)]">
-          {webChapterNumber(entry)}
-        </span>
-        <span class="min-w-0 flex-1">
-          <span class="block truncate text-[var(--ink-primary)]">
-            {entry.titleZh || entry.titleJp ||
-              `第 ${(entry.sectionIndex ?? entry.tocIndex) + 1} 节`}
-          </span>
-          <Show
-            when={entry.titleZh && entry.titleJp &&
-              entry.titleZh !== entry.titleJp}
-          >
-            <span class="block truncate text-[11px] text-[var(--ink-muted)]">
-              {entry.titleJp}
-            </span>
-          </Show>
-        </span>
-        <span class="flex shrink-0 items-center gap-1.5 text-[11px] tabular-nums">
-          <Show
-            when={entry.downloaded}
-            fallback={
-              <span class="text-[var(--ink-muted)]">未下载</span>
-            }
-          >
-            <Show when={entry.hasSakura}>
-              <span
-                style={{ color: "var(--ink-sakura)" }}
-                title="含 Sakura 译文"
-              >
-                S
-              </span>
-            </Show>
-            <Show when={entry.hasGpt}>
-              <span style={{ color: "var(--ink-gpt)" }} title="含 GPT 译文">
-                G
-              </span>
-            </Show>
-            <Show when={entry.hasJp}>
-              <span class="text-[var(--ink-muted)]" title="含日文原文">
-                原
-              </span>
-            </Show>
-          </Show>
-        </span>
-      </>
+  function ungroupedWebChapters(): WebTocEntryDto[] {
+    const volumes = webVolumes();
+    if (volumes.length === 0) return [];
+    return webToc().filter((entry) => {
+      if (entry.isHeading) return false;
+      return !volumes.some((volume) =>
+        entry.tocIndex >= volume.startTocIndex &&
+        entry.tocIndex <= volume.endTocIndex
+      );
+    });
+  }
+
+  function volumeHasCurrentProgress(volume: BookVolumeGroupDto): boolean {
+    const d = detail();
+    if (!d) return false;
+    return webToc().some((entry) =>
+      !entry.isHeading &&
+      entry.tocIndex >= volume.startTocIndex &&
+      entry.tocIndex <= volume.endTocIndex &&
+      isCurrentChapter(d, entry)
     );
+  }
+
+  function isWebVolumeOpenByDefault(
+    volume: BookVolumeGroupDto,
+    index: number,
+  ): boolean {
+    if (webVolumes().length <= 6) return true;
+    if (index < 3) return true;
+    return volumeHasCurrentProgress(volume);
   }
 
   async function saveLocalEdit(event: Event): Promise<void> {
@@ -711,9 +1007,15 @@ export function BookDetailPage() {
       <div class="pb-5">
         <A
           href="/"
-          class="inline-flex items-center text-[12px] text-[var(--ink-secondary)] transition-colors hover:text-[var(--ink-primary)]"
+          class="inline-flex items-center gap-1.5 text-[12px] text-[var(--ink-secondary)] transition-colors hover:text-[var(--ink-primary)]"
         >
-          ← 返回书库
+          <ArrowLeft
+            size={13}
+            strokeWidth={1.5}
+            class="shrink-0"
+            aria-hidden="true"
+          />
+          <span>返回书库</span>
         </A>
       </div>
 
@@ -743,9 +1045,15 @@ export function BookDetailPage() {
                   setLoading(true);
                   void loadDetail(bookKey(), false);
                 }}
-                class="border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3.5 py-2 text-[12px] text-[var(--ink-primary)] transition-colors hover:bg-[var(--bg-subtle)]"
+                class="inline-flex items-center gap-1 border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3.5 py-2 text-[12px] text-[var(--ink-primary)] transition-colors hover:bg-[var(--bg-subtle)]"
               >
-                重试
+                <RefreshCw
+                  size={12}
+                  strokeWidth={1.5}
+                  class="shrink-0"
+                  aria-hidden="true"
+                />
+                <span>重试</span>
               </button>
               <A
                 href="/"
@@ -783,9 +1091,15 @@ export function BookDetailPage() {
                     <button
                       type="button"
                       onClick={() => void refreshDetail()}
-                      class="shrink-0 px-2 py-1 text-[12px] text-[var(--ink-primary)] underline underline-offset-4"
+                      class="inline-flex shrink-0 items-center gap-1 px-2 py-1 text-[12px] text-[var(--ink-primary)] underline underline-offset-4"
                     >
-                      重试
+                      <RefreshCw
+                        size={12}
+                        strokeWidth={1.5}
+                        class="shrink-0"
+                        aria-hidden="true"
+                      />
+                      <span>重试</span>
                     </button>
                   </div>
                 )}
@@ -878,17 +1192,33 @@ export function BookDetailPage() {
                         <button
                           type="button"
                           disabled
-                          class="bg-[var(--ink-primary)] px-4 py-2 text-[13px] text-[var(--bg-canvas)] opacity-40"
+                          class="inline-flex items-center gap-1.5 bg-[var(--ink-primary)] px-4 py-2 text-[13px] text-[var(--bg-canvas)] opacity-40"
                         >
-                          {hasReadProgress(d()) ? "继续阅读" : "开始阅读"}
+                          <BookOpen
+                            size={14}
+                            strokeWidth={1.5}
+                            class="shrink-0"
+                            aria-hidden="true"
+                          />
+                          <span>
+                            {hasReadProgress(d()) ? "继续阅读" : "开始阅读"}
+                          </span>
                         </button>
                       }
                     >
                       <A
                         href={readHref(d())}
-                        class="inline-flex items-center bg-[var(--ink-primary)] px-4 py-2 text-[13px] text-[var(--bg-canvas)] transition-opacity hover:opacity-85"
+                        class="inline-flex items-center gap-1.5 bg-[var(--ink-primary)] px-4 py-2 text-[13px] text-[var(--bg-canvas)] transition-opacity hover:opacity-85"
                       >
-                        {hasReadProgress(d()) ? "继续阅读" : "开始阅读"}
+                        <BookOpen
+                          size={14}
+                          strokeWidth={1.5}
+                          class="shrink-0"
+                          aria-hidden="true"
+                        />
+                        <span>
+                          {hasReadProgress(d()) ? "继续阅读" : "开始阅读"}
+                        </span>
                       </A>
                     </Show>
                     <Show when={progressLabelOf(d())}>
@@ -914,11 +1244,19 @@ export function BookDetailPage() {
                           type="button"
                           onClick={() => void handleBookSync(d())}
                           disabled={bookSyncing()}
-                          class="border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3 py-1.5 text-[12px] text-[var(--ink-primary)] transition-colors hover:bg-[var(--bg-subtle)] disabled:opacity-50"
+                          class="inline-flex items-center gap-1.5 border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3 py-1.5 text-[12px] text-[var(--ink-primary)] transition-colors hover:bg-[var(--bg-subtle)] disabled:opacity-50"
                         >
-                          {bookSyncing()
-                            ? "同步中…"
-                            : SYNC_MODE_LABELS[syncMode()]}
+                          <RefreshCw
+                            size={13}
+                            strokeWidth={1.5}
+                            class="shrink-0"
+                            aria-hidden="true"
+                          />
+                          <span>
+                            {bookSyncing()
+                              ? "同步中…"
+                              : SYNC_MODE_LABELS[syncMode()]}
+                          </span>
                         </button>
                         <select
                           value={syncMode()}
@@ -998,9 +1336,15 @@ export function BookDetailPage() {
                             setConfirmDelete(true);
                             setDeleteError(null);
                           }}
-                          class="text-[12px] text-[var(--ink-muted)] underline-offset-4 transition-colors hover:text-[var(--ink-sakura)] hover:underline"
+                          class="inline-flex items-center gap-1 text-[12px] text-[var(--ink-muted)] underline-offset-4 transition-colors hover:text-[var(--ink-sakura)] hover:underline"
                         >
-                          删除书籍
+                          <Trash2
+                            size={13}
+                            strokeWidth={1.5}
+                            class="shrink-0"
+                            aria-hidden="true"
+                          />
+                          <span>删除书籍</span>
                         </button>
                       }
                     >
@@ -1096,9 +1440,24 @@ export function BookDetailPage() {
                           <span>
                             {showJpIntro() ? "收起日文原简介" : "日文原简介"}
                           </span>
-                          <span aria-hidden="true">
-                            {showJpIntro() ? "▴" : "▾"}
-                          </span>
+                          <Show
+                            when={showJpIntro()}
+                            fallback={
+                              <ChevronDown
+                                size={13}
+                                strokeWidth={1.5}
+                                class="shrink-0"
+                                aria-hidden="true"
+                              />
+                            }
+                          >
+                            <ChevronUp
+                              size={13}
+                              strokeWidth={1.5}
+                              class="shrink-0"
+                              aria-hidden="true"
+                            />
+                          </Show>
                         </button>
                         <Show when={showJpIntro()}>
                           <p class="mt-3 whitespace-pre-wrap text-[13px] leading-relaxed text-[var(--ink-secondary)]">
@@ -1188,80 +1547,154 @@ export function BookDetailPage() {
                       type="button"
                       onClick={() => setTocDesc(!tocDesc())}
                       aria-pressed={tocDesc()}
-                      class="h-8 border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2.5 text-[12px] text-[var(--ink-secondary)] transition-colors hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)]"
+                      class="inline-flex h-8 items-center gap-1 border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2.5 text-[12px] text-[var(--ink-secondary)] transition-colors hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)]"
                     >
-                      {tocDesc() ? "倒序 ↓" : "正序 ↑"}
+                      <span>{tocDesc() ? "倒序" : "正序"}</span>
+                      <Show
+                        when={tocDesc()}
+                        fallback={
+                          <ArrowUp
+                            size={12}
+                            strokeWidth={1.5}
+                            class="shrink-0"
+                            aria-hidden="true"
+                          />
+                        }
+                      >
+                        <ArrowDown
+                          size={12}
+                          strokeWidth={1.5}
+                          class="shrink-0"
+                          aria-hidden="true"
+                        />
+                      </Show>
                     </button>
                   </div>
 
                   <div class="mt-3">
                     <Show
-                      when={filteredWebToc().length > 0}
+                      when={webVolumes().length > 0 &&
+                        tocQuery().trim().length === 0 &&
+                        tocFilter() === "all" &&
+                        !tocDesc()}
                       fallback={
-                        <div class="py-8 text-center text-[12px] text-[var(--ink-muted)]">
-                          没有匹配的章节
-                        </div>
+                        <Show
+                          when={filteredWebToc().length > 0}
+                          fallback={
+                            <div class="py-8 text-center text-[12px] text-[var(--ink-muted)]">
+                              没有匹配的章节
+                            </div>
+                          }
+                        >
+                          <For each={filteredWebToc()}>
+                            {(entry) => {
+                              if (entry.isHeading) {
+                                return (
+                                  <div class="flex items-baseline gap-2 px-2 pb-1.5 pt-4">
+                                    <span class="editorial-title text-[13px] font-medium text-[var(--ink-primary)]">
+                                      {entry.titleZh || entry.titleJp || "目录"}
+                                    </span>
+                                    <span
+                                      class="h-px flex-1 bg-[var(--border-hairline)]"
+                                      aria-hidden="true"
+                                    />
+                                    <Show
+                                      when={entry.titleZh && entry.titleJp &&
+                                        entry.titleZh !== entry.titleJp}
+                                    >
+                                      <span class="shrink-0 text-[11px] text-[var(--ink-muted)]">
+                                        {entry.titleJp}
+                                      </span>
+                                    </Show>
+                                  </div>
+                                );
+                              }
+
+                              const current = () =>
+                                isCurrentChapter(d(), entry) ||
+                                (currentChapterId(d()) !== null &&
+                                  currentChapterId(d()) === entry.chapterId);
+
+                              return (
+                                <WebChapterRow
+                                  entry={entry}
+                                  current={current()}
+                                  href={entry.downloaded &&
+                                      entry.sectionIndex !== null
+                                    ? readSectionHref(
+                                      entry.sectionIndex,
+                                      entry.chapterId,
+                                    )
+                                    : null}
+                                />
+                              );
+                            }}
+                          </For>
+                        </Show>
                       }
                     >
-                      <For each={filteredWebToc()}>
-                        {(entry) => {
-                          const sectionIndex = entry.sectionIndex;
-                          if (entry.isHeading) {
-                            return (
-                              <div class="flex items-baseline gap-2 px-2 pb-1.5 pt-4">
-                                <span class="editorial-title text-[13px] font-medium text-[var(--ink-primary)]">
-                                  {entry.titleZh || entry.titleJp || "目录"}
-                                </span>
-                                <span
-                                  class="h-px flex-1 bg-[var(--border-hairline)]"
-                                  aria-hidden="true"
+                      <div class="mb-1 flex items-center gap-2 text-[11px] text-[var(--ink-muted)]">
+                        <span>按卷归并目录</span>
+                        <span
+                          class="h-px flex-1 bg-[var(--border-hairline)]"
+                          aria-hidden="true"
+                        />
+                        <span class="tabular-nums">
+                          {webVolumes().length} 卷
+                        </span>
+                      </div>
+                      <ul>
+                        <For each={webVolumes()}>
+                          {(volume, index) => (
+                            <WebVolumeGroup
+                              volume={volume}
+                              chapters={webVolumeChapters(volume)}
+                              defaultOpen={isWebVolumeOpenByDefault(
+                                volume,
+                                index(),
+                              )}
+                              currentChapterId={currentChapterId(d())}
+                              currentSectionIndex={d().progress?.sectionIndex ??
+                                null}
+                              readHref={readSectionHref}
+                            />
+                          )}
+                        </For>
+                      </ul>
+                      <Show when={ungroupedWebChapters().length > 0}>
+                        <div class="mt-3">
+                          <div class="flex items-center gap-2 px-1 py-2 text-[11px] text-[var(--ink-muted)]">
+                            <span>未归卷章节</span>
+                            <span
+                              class="h-px flex-1 bg-[var(--border-hairline)]"
+                              aria-hidden="true"
+                            />
+                            <span class="tabular-nums">
+                              {ungroupedWebChapters().length} 章
+                            </span>
+                          </div>
+                          <div class="flex flex-col border-l border-[var(--border-hairline)] pl-2">
+                            <For each={ungroupedWebChapters()}>
+                              {(entry) => (
+                                <WebChapterRow
+                                  entry={entry}
+                                  current={isCurrentChapter(d(), entry) ||
+                                    (currentChapterId(d()) !== null &&
+                                      currentChapterId(d()) ===
+                                        entry.chapterId)}
+                                  href={entry.downloaded &&
+                                      entry.sectionIndex !== null
+                                    ? readSectionHref(
+                                      entry.sectionIndex,
+                                      entry.chapterId,
+                                    )
+                                    : null}
                                 />
-                                <Show
-                                  when={entry.titleZh && entry.titleJp &&
-                                    entry.titleZh !== entry.titleJp}
-                                >
-                                  <span class="shrink-0 text-[11px] text-[var(--ink-muted)]">
-                                    {entry.titleJp}
-                                  </span>
-                                </Show>
-                              </div>
-                            );
-                          }
-
-                          const current = () =>
-                            isCurrentChapter(d(), entry) ||
-                            (currentChapterId(d()) !== null &&
-                              currentChapterId(d()) === entry.chapterId);
-                          const rowClass = () =>
-                            `flex items-center gap-3 border-b border-l-2 border-[var(--border-hairline)] px-2 py-2.5 text-[12px] transition-colors ${
-                              current()
-                                ? "border-l-[var(--ink-primary)] bg-[var(--bg-surface)]"
-                                : "border-l-transparent hover:bg-[var(--bg-surface)]"
-                            } ${entry.downloaded ? "" : "opacity-55"}`;
-
-                          return (
-                            <Show
-                              when={entry.downloaded && sectionIndex !== null}
-                              fallback={
-                                <div class={rowClass()}>
-                                  {webChapterInner(entry)}
-                                </div>
-                              }
-                            >
-                              <A
-                                href={readSectionHref(
-                                  sectionIndex ?? 0,
-                                  entry.chapterId,
-                                )}
-                                class={rowClass()}
-                                aria-current={current() ? "true" : undefined}
-                              >
-                                {webChapterInner(entry)}
-                              </A>
-                            </Show>
-                          );
-                        }}
-                      </For>
+                              )}
+                            </For>
+                          </div>
+                        </div>
+                      </Show>
                     </Show>
                   </div>
                 </section>

@@ -255,6 +255,79 @@
 }
 
 /* ---------------------------------------------------------------------------
+ * EditorialRange: sharp Write.as scrubber with Foliate-style ticks
+ * ------------------------------------------------------------------------- */
+.editorial-range-input {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  opacity: 0;
+  cursor: pointer;
+  appearance: none;
+  -webkit-appearance: none;
+  background: transparent;
+}
+
+.editorial-range-input:disabled {
+  cursor: not-allowed;
+}
+
+.editorial-range-input::-webkit-slider-runnable-track {
+  height: 28px;
+  background: transparent;
+}
+
+.editorial-range-input::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 12px;
+  height: 28px;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+}
+
+.editorial-range-input::-moz-range-track {
+  height: 28px;
+  background: transparent;
+}
+
+.editorial-range-input::-moz-range-progress {
+  background: transparent;
+}
+
+.editorial-range-input::-moz-range-thumb {
+  width: 12px;
+  height: 28px;
+  appearance: none;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+}
+
+.editorial-range-thumb {
+  transform: translate(-50%, -50%);
+  transition: transform 120ms ease;
+}
+
+.editorial-range-input:focus-visible + .editorial-range-visual .editorial-range-thumb {
+  outline: 1px solid var(--ink-primary);
+  outline-offset: 2px;
+}
+
+.editorial-range-input:hover:not(:disabled) + .editorial-range-visual .editorial-range-thumb {
+  transform: translate(-50%, -50%) scale(1.12);
+}
+
+.editorial-range-input:disabled + .editorial-range-visual {
+  opacity: 0.45;
+}
+
+/* ---------------------------------------------------------------------------
  * AdaptiveSheet motion + mobile width guard
  * ------------------------------------------------------------------------- */
 @keyframes sheet-slide-up {
@@ -331,5 +404,8 @@
   .adaptive-sheet-panel,
   .hairline-indeterminate {
     animation: none;
+  }
+  .editorial-range-thumb {
+    transition: none;
   }
 }

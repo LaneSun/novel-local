@@ -4,6 +4,7 @@
 //   - nonOccluding: NO dark scrim — reading surface stays 100% legible;
 //     click-outside or Esc still closes the sheet.
 
+import { X } from "lucide-solid";
 import {
   Show,
   createEffect,
@@ -104,11 +105,16 @@ export function AdaptiveSheet(props: AdaptiveSheetProps) {
                 <button
                   type="button"
                   onClick={() => props.onClose()}
-                  class="inline-flex h-7 w-7 items-center justify-center text-[18px] leading-none text-[var(--ink-secondary)] transition-colors hover:bg-[var(--bg-surface)] hover:text-[var(--ink-primary)]"
+                  class="inline-flex h-7 w-7 items-center justify-center text-[var(--ink-secondary)] transition-colors hover:bg-[var(--bg-surface)] hover:text-[var(--ink-primary)]"
                   aria-label="关闭"
                   title="关闭 (Esc)"
                 >
-                  <span aria-hidden="true">×</span>
+                  <X
+                    size={16}
+                    strokeWidth={1.5}
+                    class="shrink-0"
+                    aria-hidden="true"
+                  />
                 </button>
               </div>
             </header>

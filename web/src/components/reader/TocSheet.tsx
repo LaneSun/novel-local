@@ -12,6 +12,7 @@ import {
   on,
   onCleanup,
 } from "solid-js";
+import { Crosshair, Search } from "lucide-solid";
 import type { WenkuVolumeDto } from "@shared/api.ts";
 import { AdaptiveSheet } from "../layout/AdaptiveSheet.tsx";
 
@@ -20,6 +21,7 @@ export interface TocItem {
   title: string;
   titleJp?: string | null;
   volumeTitle?: string | null;
+  volumeCoverUrl?: string | null;
   chapterId?: string | null;
   hasSakura?: boolean;
   hasGpt?: boolean;
@@ -41,7 +43,36 @@ export interface TocSheetProps {
 interface TocGroup {
   key: string;
   volumeTitle: string | null;
+  volumeCoverUrl?: string | null;
   items: TocItem[];
+}
+
+function VolumeCoverThumb(props: { url?: string | null; class?: string }) {
+  const [failed, setFailed] = createSignal(false);
+  const url = () => {
+    const raw = typeof props.url === "string" ? props.url.trim() : "";
+    return raw;
+  };
+  createEffect(
+    on(
+      url,
+      () => setFailed(false),
+      { defer: true },
+    ),
+  );
+  return (
+    <Show when={url().length > 0 && !failed()}>
+      <img
+        src={url()}
+        alt=""
+        loading="lazy"
+        decoding="async"
+        aria-hidden="true"
+        onError={() => setFailed(true)}
+        class={`h-6 w-4 shrink-0 object-cover ${props.class ?? ""}`}
+      />
+    </Show>
+  );
 }
 
 function normalizeForFilter(value: string): string {
@@ -79,10 +110,18 @@ export function TocSheet(props: TocSheetProps) {
         typeof item.volumeTitle === "string" && item.volumeTitle.trim().length > 0
           ? item.volumeTitle.trim()
           : null;
-      if (!current || current.volumeTitle !== volumeTitle) {
+      const volumeCoverUrl = typeof item.volumeCoverUrl === "string" &&
+          item.volumeCoverUrl.trim().length > 0
+        ? item.volumeCoverUrl.trim()
+        : null;
+      if (
+        !current || current.volumeTitle !== volumeTitle ||
+        (current.volumeCoverUrl ?? null) !== volumeCoverUrl
+      ) {
         current = {
-          key: `${volumeTitle ?? ""}:${item.sectionIndex}:${out.length}`,
+          key: `${volumeTitle ?? ""}:${volumeCoverUrl ?? ""}:${item.sectionIndex}:${out.length}`,
           volumeTitle,
+          volumeCoverUrl,
           items: [],
         };
         out.push(current);
@@ -183,7 +222,7 @@ export function TocSheet(props: TocSheetProps) {
                         if (!ready()) return;
                         props.onSelectVolume?.(vol.volumeKey);
                       }}
-                      class={`shrink-0 whitespace-nowrap px-2 py-1 text-[11px] transition-colors ${
+                      class={`inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap px-2 py-1 text-[11px] transition-colors ${
                         !ready()
                           ? "cursor-not-allowed text-[var(--ink-muted)] opacity-45"
                           : active()
@@ -191,9 +230,10 @@ export function TocSheet(props: TocSheetProps) {
                           : "text-[var(--ink-secondary)] hover:bg-[var(--bg-surface)] hover:text-[var(--ink-primary)]"
                       }`}
                     >
-                      {label()}
+                      <VolumeCoverThumb url={vol.coverUrl} />
+                      <span>{label()}</span>
                       <Show when={!ready()}>
-                        <span class="ml-1 text-[10px]">
+                        <span class="text-[10px]">
                           {vol.status === "untranslated_remote_only"
                             ? "未译"
                             : "待处理"}
@@ -207,19 +247,33 @@ export function TocSheet(props: TocSheetProps) {
           </Show>
 
           <div class="flex items-center gap-2 px-3 py-2.5">
-            <input
-              type="search"
-              value={query()}
-              onInput={(e) => setQuery(e.currentTarget.value)}
-              placeholder="筛选章节…"
-              aria-label="筛选章节"
-              class="min-w-0 flex-1 border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-[12px] text-[var(--ink-primary)] outline-none transition-colors placeholder:text-[var(--ink-muted)] focus:border-[var(--ink-primary)]"
-            />
+            <div class="relative min-w-0 flex-1">
+              <Search
+                size={13}
+                strokeWidth={1.5}
+                class="pointer-events-none absolute left-2.5 top-1/2 shrink-0 -translate-y-1/2 text-[var(--ink-muted)]"
+                aria-hidden="true"
+              />
+              <input
+                type="search"
+                value={query()}
+                onInput={(e) => setQuery(e.currentTarget.value)}
+                placeholder="筛选章节…"
+                aria-label="筛选章节"
+                class="w-full border border-[var(--border-hairline)] bg-[var(--bg-surface)] py-1.5 pl-7 pr-2.5 text-[12px] text-[var(--ink-primary)] outline-none transition-colors placeholder:text-[var(--ink-muted)] focus:border-[var(--ink-primary)]"
+              />
+            </div>
             <button
               type="button"
               onClick={locateCurrent}
-              class="shrink-0 whitespace-nowrap px-2 py-1.5 text-[11px] text-[var(--ink-secondary)] transition-colors hover:bg-[var(--bg-surface)] hover:text-[var(--ink-primary)]"
+              class="inline-flex shrink-0 items-center gap-1 whitespace-nowrap px-2 py-1.5 text-[11px] text-[var(--ink-secondary)] transition-colors hover:bg-[var(--bg-surface)] hover:text-[var(--ink-primary)]"
             >
+              <Crosshair
+                size={13}
+                strokeWidth={1.5}
+                class="shrink-0"
+                aria-hidden="true"
+              />
               定位当前
             </button>
           </div>
@@ -238,8 +292,9 @@ export function TocSheet(props: TocSheetProps) {
               {(group) => (
                 <div>
                   <Show when={group.volumeTitle}>
-                    <div class="border-b border-[var(--border-hairline)] bg-[var(--bg-surface)] px-4 py-1.5 text-[10px] font-medium uppercase tracking-[0.12em] text-[var(--ink-muted)]">
-                      {group.volumeTitle}
+                    <div class="flex items-center gap-2 border-b border-[var(--border-hairline)] bg-[var(--bg-surface)] px-4 py-1.5 text-[10px] font-medium uppercase tracking-[0.12em] text-[var(--ink-muted)]">
+                      <VolumeCoverThumb url={group.volumeCoverUrl} />
+                      <span class="min-w-0 truncate">{group.volumeTitle}</span>
                     </div>
                   </Show>
                   <For each={group.items}>

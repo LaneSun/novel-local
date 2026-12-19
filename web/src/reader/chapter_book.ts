@@ -99,6 +99,37 @@ function titleOfEntry(entry: ChapterManifestEntry): string {
   return zh || jp || `第 ${entry.sectionIndex + 1} 节`;
 }
 
+function volumeGroupKeyOf(entry: ChapterManifestEntry): string {
+  const key = typeof entry.volumeKey === "string" &&
+      entry.volumeKey.trim().length > 0
+    ? entry.volumeKey.trim()
+    : "";
+  if (key) return key;
+  const zh = typeof entry.volumeTitleZh === "string" &&
+      entry.volumeTitleZh.trim().length > 0
+    ? entry.volumeTitleZh.trim()
+    : "";
+  if (zh) return zh;
+  const title = typeof entry.volumeTitle === "string" &&
+      entry.volumeTitle.trim().length > 0
+    ? entry.volumeTitle.trim()
+    : "";
+  return title;
+}
+
+function volumeDisplayLabelOf(entry: ChapterManifestEntry): string {
+  const zh = typeof entry.volumeTitleZh === "string" &&
+      entry.volumeTitleZh.trim().length > 0
+    ? entry.volumeTitleZh.trim()
+    : "";
+  if (zh) return zh;
+  const title = typeof entry.volumeTitle === "string" &&
+      entry.volumeTitle.trim().length > 0
+    ? entry.volumeTitle.trim()
+    : "";
+  return title;
+}
+
 function buildToc(entries: ChapterManifestEntry[]): ChapterBookTocItem[] {
   const leaves: ChapterBookTocItem[] = entries.map((entry) => ({
     label: titleOfEntry(entry),
@@ -106,35 +137,30 @@ function buildToc(entries: ChapterManifestEntry[]): ChapterBookTocItem[] {
     sectionIndex: entry.sectionIndex,
   }));
 
-  const hasAnyVolume = entries.some((entry) => {
-    const vt = entry.volumeTitle;
-    return typeof vt === "string" && vt.trim().length > 0;
-  });
+  const hasAnyVolume = entries.some((entry) =>
+    volumeGroupKeyOf(entry).length > 0
+  );
   if (!hasAnyVolume) return leaves;
 
   const toc: ChapterBookTocItem[] = [];
   let i = 0;
   while (i < entries.length) {
-    const volumeTitle = typeof entries[i].volumeTitle === "string"
-      ? entries[i].volumeTitle!.trim()
-      : "";
-    if (!volumeTitle) {
+    const groupKey = volumeGroupKeyOf(entries[i]);
+    if (!groupKey) {
       toc.push(leaves[i]);
       i++;
       continue;
     }
     const subitems: ChapterBookTocItem[] = [];
+    let label = volumeDisplayLabelOf(entries[i]);
     let j = i;
-    while (j < entries.length) {
-      const nextTitle = typeof entries[j].volumeTitle === "string"
-        ? entries[j].volumeTitle!.trim()
-        : "";
-      if (nextTitle !== volumeTitle) break;
+    while (j < entries.length && volumeGroupKeyOf(entries[j]) === groupKey) {
+      if (!label) label = volumeDisplayLabelOf(entries[j]);
       subitems.push(leaves[j]);
       j++;
     }
     toc.push({
-      label: volumeTitle,
+      label: label || groupKey,
       href: leaves[i].href,
       subitems,
     });
@@ -286,6 +312,15 @@ export function createChapterBookAdapter(
         ? entry.size
         : MIN_SECTION_SIZE,
     );
+    const volumeCoverUrl = entry.volumeCoverUrl ??
+      (arrayIndex === 0 ? manifest.volumeCoverUrl ?? null : null);
+    const showVolumeCover = !!volumeCoverUrl && (
+      arrayIndex === 0 ||
+      (entry.volumeKey != null &&
+        entry.volumeKey !== entries[arrayIndex - 1]?.volumeKey) ||
+      (!entry.volumeKey &&
+        entry.volumeCoverUrl !== entries[arrayIndex - 1]?.volumeCoverUrl)
+    );
 
     const unload = (): void => {
       const url = activeBlobUrls.get(sectionIndex);
@@ -303,7 +338,16 @@ export function createChapterBookAdapter(
       noteAccess(sectionIndex);
       const record = await loadRecord(sectionIndex, entry.chapterId);
       if (destroyed) throw new Error("ChapterBookAdapter has been destroyed");
-      return buildChapterHtml(record, bookTitle);
+      const locOrigin = typeof globalThis.location?.origin === "string" &&
+          /^https?:\/\//i.test(globalThis.location.origin)
+        ? globalThis.location.origin
+        : undefined;
+      return buildChapterHtml(record, bookTitle, {
+        bookKey: manifest.bookKey,
+        showVolumeCover,
+        volumeCoverUrl,
+        assetBaseOrigin: locOrigin,
+      });
     };
 
     return {

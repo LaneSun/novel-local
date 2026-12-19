@@ -2,7 +2,10 @@
 // emission. INVARIANT: pure block layout — every layout rule here/DOM
 // structure is plain `display: block` compatible with foliate-js pagination.
 
-import type { ChapterJsonlRecord } from "../../../shared/jsonl.ts";
+import type {
+  ChapterImageBlock,
+  ChapterJsonlRecord,
+} from "../../../shared/jsonl.ts";
 import type { LangKey } from "../../../shared/models.ts";
 import type { TranslationDisplayPrefs } from "../../../shared/prefs.ts";
 
@@ -301,12 +304,166 @@ function cleanTitle(value: string | null | undefined): string {
   return typeof value === "string" ? value.trim() : "";
 }
 
+export interface BuildChapterHtmlOptions {
+  bookKey?: string;
+  showVolumeCover?: boolean;
+  volumeCoverUrl?: string | null;
+  /** Same-origin http(s) origin (e.g. window.location.origin) for resolving root-relative URLs inside blob: iframes. */
+  assetBaseOrigin?: string;
+}
+
+function normalizeHttpOrigin(origin: string | undefined): string {
+  if (typeof origin !== "string") return "";
+  const trimmed = origin.trim().replace(/\/+$/u, "");
+  return /^https?:\/\/[^/\s]+$/iu.test(trimmed) ? trimmed : "";
+}
+
+export function buildBookAssetUrl(
+  bookKey: string,
+  assetPath: string,
+  assetBaseOrigin?: string,
+): string {
+  const key = typeof bookKey === "string" ? bookKey.trim() : "";
+  if (!key) return "";
+  const normalized = typeof assetPath === "string"
+    ? assetPath.trim().replace(/\\/g, "/")
+    : "";
+  const stripped = normalized.replace(/^\/+/u, "");
+  if (!stripped) return "";
+  const segments: string[] = [];
+  for (const segment of stripped.split("/")) {
+    if (segment.length === 0 || segment === "." || segment === "..") return "";
+    segments.push(encodeURIComponent(segment));
+  }
+  if (segments.length === 0) return "";
+  const base = normalizeHttpOrigin(assetBaseOrigin);
+  return `${base}/api/books/${encodeURIComponent(key)}/assets/${
+    segments.join("/")
+  }`;
+}
+
+const INLINE_JP_ALLOWED_TAGS = new Set([
+  "ruby",
+  "rt",
+  "rp",
+  "em",
+  "strong",
+]);
+
+function findTagEnd(input: string, start: number): number {
+  let quote: string | null = null;
+  for (let i = start + 1; i < input.length; i++) {
+    const ch = input[i];
+    if (quote) {
+      if (ch === quote) quote = null;
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (ch === ">") {
+      return i;
+    }
+  }
+  return -1;
+}
+
+export function sanitizeInlineJpHtml(rawHtml: string): string {
+  const input = typeof rawHtml === "string" ? rawHtml : "";
+  let output = "";
+  let i = 0;
+  while (i < input.length) {
+    const ch = input[i];
+    if (ch !== "<") {
+      output += ch;
+      i++;
+      continue;
+    }
+    if (input.startsWith("<!--", i)) {
+      const end = input.indexOf("-->", i + 4);
+      if (end < 0) break;
+      i = end + 3;
+      continue;
+    }
+    const tagEnd = findTagEnd(input, i);
+    if (tagEnd < 0) {
+      output += "&lt;";
+      i++;
+      continue;
+    }
+    const inner = input.slice(i + 1, tagEnd);
+    const trimmed = inner.trimStart();
+    if (!trimmed.startsWith("/") && !/^[a-zA-Z]/.test(trimmed)) {
+      output += "&lt;";
+      i++;
+      continue;
+    }
+    const isClosing = trimmed.startsWith("/");
+    const body = isClosing ? trimmed.slice(1).trimStart() : trimmed;
+    const nameMatch = /^([a-zA-Z][a-zA-Z0-9]*)/.exec(body);
+    const name = nameMatch ? nameMatch[1].toLowerCase() : "";
+    const afterName = nameMatch ? body.slice(nameMatch[1].length) : body;
+    const selfClosing = /\/\s*$/u.test(afterName);
+
+    if (!isClosing && (name === "script" || name === "style")) {
+      if (selfClosing) {
+        i = tagEnd + 1;
+        continue;
+      }
+      const closingRe = new RegExp(`</${name}\\b[^>]*>`, "i");
+      const rest = input.slice(tagEnd + 1);
+      const match = closingRe.exec(rest);
+      if (!match) break; // unclosed script/style: drop remainder
+      i = tagEnd + 1 + match.index + match[0].length;
+      continue;
+    }
+
+    if (name === "br" && !isClosing) {
+      output += "<br>";
+    } else if (isClosing) {
+      if (INLINE_JP_ALLOWED_TAGS.has(name)) output += `</${name}>`;
+    } else if (INLINE_JP_ALLOWED_TAGS.has(name)) {
+      output += `<${name}>`;
+    }
+    i = tagEnd + 1;
+  }
+  return output.replace(/^[\u3000\s\u00a0]+/u, "");
+}
+
+function renderJpLine(
+  rawText: string,
+  rawHtml: string | null | undefined,
+): string {
+  const text = stripLeadingIndent(rawText);
+  const scene = isSceneBreak(text);
+  const cls = scene ? "nl-line nl-jp nl-scene-break" : "nl-line nl-jp";
+  if (typeof rawHtml === "string" && rawHtml.length > 0) {
+    return `<p class="${cls}" data-lang="jp" lang="ja">${
+      sanitizeInlineJpHtml(rawHtml)
+    }</p>`;
+  }
+  return `<p class="${cls}" data-lang="jp" lang="ja">${escapeHtml(text)}</p>`;
+}
+
+function renderChapterFigure(
+  img: ChapterImageBlock,
+  bookKey: string,
+  assetBaseOrigin?: string,
+): string {
+  const url = buildBookAssetUrl(bookKey, img.assetPath, assetBaseOrigin);
+  if (!url) return "";
+  const alt = typeof img.alt === "string" ? img.alt : "";
+  return `<figure class="nl-figure" data-after-p="${
+    escapeHtml(String(img.afterParagraph ?? ""))
+  }"><img src="${escapeHtml(url)}" alt="${
+    escapeHtml(alt)
+  }" loading="lazy" decoding="async" /></figure>`;
+}
+
 /**
  * Emit a self-contained UTF-8 HTML5 chapter document from a JSONL record.
  */
 export function buildChapterHtml(
   record: ChapterJsonlRecord,
   bookTitle: string,
+  options?: BuildChapterHtmlOptions,
 ): string {
   const zhTitle = cleanTitle(record.titleZh);
   const jpTitle = cleanTitle(record.titleJp);
@@ -327,6 +484,37 @@ export function buildChapterHtml(
     record.sakuraParagraphs == null && record.lang !== "ja";
   const plainLang = lineLangFor(record.lang);
   const docLang = htmlLangFor(record.lang);
+  const jpHtmlParagraphs = Array.isArray(record.jpHtmlParagraphs)
+    ? record.jpHtmlParagraphs
+    : null;
+
+  const bookKey =
+    typeof options?.bookKey === "string" && options.bookKey.length > 0
+      ? options.bookKey
+      : "";
+  const assetBaseOrigin = normalizeHttpOrigin(options?.assetBaseOrigin);
+  const rawImages = Array.isArray(record.images) ? record.images : [];
+  const frontFigures: string[] = [];
+  const midFigures = new Map<number, string[]>();
+  const tailFigures: string[] = [];
+  if (bookKey && rawImages.length > 0) {
+    for (const img of rawImages) {
+      if (!img || typeof img.assetPath !== "string") continue;
+      const figure = renderChapterFigure(img, bookKey, assetBaseOrigin);
+      if (!figure) continue;
+      const after = Number(img.afterParagraph);
+      if (!Number.isFinite(after) || after >= paragraphs.length) {
+        tailFigures.push(figure);
+      } else if (after < 0) {
+        frontFigures.push(figure);
+      } else {
+        const k = Math.floor(after);
+        const list = midFigures.get(k);
+        if (list) list.push(figure);
+        else midFigures.set(k, [figure]);
+      }
+    }
+  }
 
   const pairHtml: string[] = [];
   for (let k = 0; k < paragraphs.length; k++) {
@@ -353,7 +541,7 @@ export function buildChapterHtml(
     if (gptPresent) langs.push("gpt");
     if (sakuraPresent) langs.push("sakura");
 
-    let inner = renderLine("nl-jp", "jp", "ja", jpText);
+    let inner = renderJpLine(jpText, jpHtmlParagraphs?.[k]);
     if (gptPresent) {
       inner += renderLine("nl-gpt", "gpt", "zh-CN", String(gpt![k] ?? ""));
     }
@@ -372,6 +560,17 @@ export function buildChapterHtml(
     );
   }
 
+  const bodyParts: string[] = [];
+  for (const figure of frontFigures) bodyParts.push(figure);
+  for (let k = 0; k < pairHtml.length; k++) {
+    bodyParts.push(pairHtml[k]);
+    const mids = midFigures.get(k);
+    if (mids) {
+      for (const figure of mids) bodyParts.push(figure);
+    }
+  }
+  for (const figure of tailFigures) bodyParts.push(figure);
+
   const header = `<header class="nl-ch-head"><h1${
     mainTitleIsJp ? ' lang="ja"' : ""
   }>${escapeHtml(mainTitle)}</h1>${
@@ -379,6 +578,29 @@ export function buildChapterHtml(
       ? `<p class="nl-ch-title-jp" lang="ja">${escapeHtml(subtitleJp)}</p>`
       : ""
   }</header>`;
+
+  const coverUrlRaw = typeof options?.volumeCoverUrl === "string"
+    ? options.volumeCoverUrl.trim()
+    : "";
+  const coverUrlResolved = coverUrlRaw.startsWith("/")
+    ? `${assetBaseOrigin}${coverUrlRaw}`
+    : coverUrlRaw;
+  const coverUrlAllowed = coverUrlRaw.startsWith("/") ||
+    coverUrlRaw.startsWith("blob:") ||
+    coverUrlRaw.startsWith("data:image/") ||
+    (assetBaseOrigin.length > 0 &&
+      coverUrlRaw.startsWith(`${assetBaseOrigin}/`));
+  const showVolumeCover = options?.showVolumeCover === true && coverUrlAllowed;
+  const coverAlt = escapeHtml(
+    cleanTitle(record.volumeTitleZh) ||
+      cleanTitle(record.volumeTitle) ||
+      cleanTitle(bookTitle),
+  );
+  const volumeCoverHtml = showVolumeCover
+    ? `<figure class="nl-vol-cover"><img src="${
+      escapeHtml(coverUrlResolved)
+    }" alt="${coverAlt}" loading="eager" decoding="async" /></figure>`
+    : "";
 
   return `<!DOCTYPE html>
 <html lang="${docLang}">
@@ -388,9 +610,9 @@ export function buildChapterHtml(
 <title>${escapeHtml(docTitle)}</title>
 </head>
 <body>
-${header}
+${volumeCoverHtml}${header}
 <main class="nl-ch-body">
-${pairHtml.join("\n")}
+${bodyParts.join("\n")}
 </main>
 </body>
 </html>`;

@@ -2,6 +2,7 @@
 // onSave(folderIds) immediately; "+ 新建标签" creates a folder on the fly and
 // auto-selects it.
 
+import { Plus } from "lucide-solid";
 import {
   For,
   Show,
@@ -169,7 +170,13 @@ export function FolderTagEditor(props: FolderTagEditorProps) {
                 disabled={saving() || creating()}
                 class="inline-flex items-center gap-1 px-2 py-1 text-[12px] text-[var(--ink-secondary)] transition-colors hover:bg-[var(--bg-surface)] hover:text-[var(--ink-primary)] disabled:opacity-60"
               >
-                + 新建标签
+                <Plus
+                  size={12}
+                  strokeWidth={1.5}
+                  class="shrink-0"
+                  aria-hidden="true"
+                />
+                <span>新建标签</span>
               </button>
             }
           >

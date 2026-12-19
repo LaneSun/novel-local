@@ -2,6 +2,13 @@
 // optional multi-language preset cycle, and quiet TOC / search / settings actions.
 
 import { A } from "@solidjs/router";
+import {
+  ArrowLeft,
+  Languages,
+  List,
+  Search,
+  SlidersHorizontal,
+} from "lucide-solid";
 import { Show } from "solid-js";
 import type { TranslationPresetId } from "@shared/prefs.ts";
 
@@ -41,7 +48,7 @@ export function ReaderTopBar(props: ReaderTopBarProps) {
   };
 
   const actionClass =
-    "inline-flex h-7 items-center whitespace-nowrap px-1.5 text-[12px] text-[var(--ink-secondary)] transition-colors hover:bg-[var(--bg-surface)] hover:text-[var(--ink-primary)] sm:px-2";
+    "inline-flex h-7 items-center gap-1 whitespace-nowrap px-1.5 text-[12px] text-[var(--ink-secondary)] transition-colors hover:bg-[var(--bg-surface)] hover:text-[var(--ink-primary)] sm:px-2";
 
   return (
     <header
@@ -58,10 +65,16 @@ export function ReaderTopBar(props: ReaderTopBarProps) {
         <div class="flex min-w-0 flex-1 items-center gap-1.5 sm:gap-3">
           <A
             href={`/books/${encodeURIComponent(props.bookKey)}`}
-            class="shrink-0 whitespace-nowrap px-1.5 py-1 text-[12px] text-[var(--ink-secondary)] transition-colors hover:bg-[var(--bg-surface)] hover:text-[var(--ink-primary)]"
+            class="inline-flex h-7 shrink-0 items-center gap-1 whitespace-nowrap px-1.5 text-[12px] text-[var(--ink-secondary)] transition-colors hover:bg-[var(--bg-surface)] hover:text-[var(--ink-primary)]"
             aria-label="返回书籍详情"
           >
-            ← 返回
+            <ArrowLeft
+              size={14}
+              strokeWidth={1.5}
+              class="shrink-0"
+              aria-hidden="true"
+            />
+            <span class="hidden sm:inline">返回</span>
           </A>
           <div class="min-w-0 flex-1">
             <div class="editorial-title truncate text-[13px] font-medium leading-tight text-[var(--ink-primary)] sm:text-[14px]">
@@ -80,11 +93,19 @@ export function ReaderTopBar(props: ReaderTopBarProps) {
             <button
               type="button"
               onClick={() => props.onCycleTranslation()}
-              class="inline-flex h-7 items-center whitespace-nowrap border border-[var(--border-hairline)] px-1.5 text-[11px] text-[var(--ink-secondary)] transition-colors hover:border-[var(--ink-primary)] hover:text-[var(--ink-primary)] sm:px-2 sm:text-[12px]"
+              class="inline-flex h-7 items-center gap-1 whitespace-nowrap border border-[var(--border-hairline)] px-1.5 text-[11px] text-[var(--ink-secondary)] transition-colors hover:border-[var(--ink-primary)] hover:text-[var(--ink-primary)] sm:px-2 sm:text-[12px]"
               title="切换译文显示（快捷键 1-4）"
               aria-label={`切换译文显示，当前：${presetLabel(props.translationPreset)}`}
             >
-              {presetLabel(props.translationPreset)}
+              <Languages
+                size={13}
+                strokeWidth={1.5}
+                class="shrink-0"
+                aria-hidden="true"
+              />
+              <span class="hidden sm:inline">
+                {presetLabel(props.translationPreset)}
+              </span>
             </button>
           </Show>
           <button
@@ -92,24 +113,45 @@ export function ReaderTopBar(props: ReaderTopBarProps) {
             onClick={() => props.onOpenToc()}
             class={actionClass}
             title="目录 (T)"
+            aria-label="目录"
           >
-            目录
+            <List
+              size={14}
+              strokeWidth={1.5}
+              class="shrink-0"
+              aria-hidden="true"
+            />
+            <span class="hidden sm:inline">目录</span>
           </button>
           <button
             type="button"
             onClick={() => props.onOpenSearch()}
             class={actionClass}
             title="书内搜索 (F / /)"
+            aria-label="搜索"
           >
-            搜索
+            <Search
+              size={14}
+              strokeWidth={1.5}
+              class="shrink-0"
+              aria-hidden="true"
+            />
+            <span class="hidden sm:inline">搜索</span>
           </button>
           <button
             type="button"
             onClick={() => props.onOpenSettings()}
             class={actionClass}
             title="阅读设置 (S)"
+            aria-label="设置"
           >
-            设置
+            <SlidersHorizontal
+              size={14}
+              strokeWidth={1.5}
+              class="shrink-0"
+              aria-hidden="true"
+            />
+            <span class="hidden sm:inline">设置</span>
           </button>
         </div>
       </div>

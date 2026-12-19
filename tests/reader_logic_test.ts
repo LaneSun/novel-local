@@ -11,14 +11,22 @@ import type {
   ReaderPreferences,
   TranslationDisplayPrefs,
 } from "../shared/prefs.ts";
-import type { ReaderManifestDto } from "../shared/api.ts";
+import type { ChapterManifestEntry, ReaderManifestDto } from "../shared/api.ts";
 import type { ChapterJsonlRecord } from "../shared/jsonl.ts";
 import { sha1Async, sha1Bytes } from "../web/src/reader/sha1.ts";
 import {
+  buildBookAssetUrl,
   buildChapterHtml,
   escapeHtml,
+  sanitizeInlineJpHtml,
   syncPairDOM,
 } from "../web/src/reader/sync_pair_dom.ts";
+import {
+  computeEpubRangeTicks,
+  computeManifestRangeTicks,
+  decimateRangeTicks,
+  lookupTickAtFraction,
+} from "../web/src/reader/range_ticks.ts";
 import {
   BUILTIN_FONT_STACKS,
   buildReaderIframeCss,
@@ -1000,6 +1008,353 @@ Deno.test("epub sanitizer: strips scripts and inline event handlers in HTML/XHTM
   };
   book.transformTarget!.dispatchEvent(new CustomEvent("data", { detail: untouchedDetail }));
   assertEquals(untouchedDetail.data, `<p onclick="keep()">css?</p>`);
+});
+
+// ---------------------------------------------------------------------------
+// 7. Wave C Part 1: jpHtml, chapter images, volume cover, range ticks
+// ---------------------------------------------------------------------------
+
+Deno.test("buildChapterHtml: jpHtmlParagraphs preserves ruby/rt/rp and strips scripts/attrs", () => {
+  const record = baseRecord({
+    paragraphs: [
+      "\u3000\u3000<ruby>漢字<rt>かんじ</rt></ruby>",
+      "<ruby>次<rt>つぎ</rt></ruby>",
+    ],
+    jpHtmlParagraphs: [
+      "\u3000\u3000<ruby data-x=\"1\">漢字<rt onclick=\"evil()\">かんじ</rt><rp>(</rp></ruby><script>alert(1)</script><em onmouseover=\"x()\">強調</em><style>.x{color:red}</style>",
+      "<strong onclick=\"bad()\">太字</strong><br/>",
+    ],
+    gptParagraphs: [
+      "<script>alert('gpt')</script>译文1",
+      "译文2",
+    ],
+  });
+  const html = buildChapterHtml(record, "书");
+  assertIncludes(
+    html,
+    '<p class="nl-line nl-jp" data-lang="jp" lang="ja"><ruby>漢字<rt>かんじ</rt><rp>(</rp></ruby><em>強調</em></p>',
+  );
+  assertIncludes(
+    html,
+    '<p class="nl-line nl-jp" data-lang="jp" lang="ja"><strong>太字</strong><br></p>',
+  );
+  assertNotIncludes(html, "<script");
+  assertNotIncludes(html, "alert(1)");
+  assertNotIncludes(html, "onclick");
+  assertNotIncludes(html, "onmouseover");
+  assertNotIncludes(html, "data-x");
+  assertNotIncludes(html, "<style");
+
+  assertEquals(
+    sanitizeInlineJpHtml(
+      "\u3000 <div> hello <br/> <b onclick=x>world</b></div>",
+    ),
+    "hello <br> world",
+  );
+  assertEquals(
+    sanitizeInlineJpHtml("  　<ruby><em>標</em><rt>ひょう</rt></ruby>"),
+    "<ruby><em>標</em><rt>ひょう</rt></ruby>",
+  );
+});
+
+Deno.test("buildChapterHtml: images anchored before/after/tail with encoded asset URLs", () => {
+  const record = baseRecord({
+    lang: "ja",
+    paragraphs: ["P0", "P1"],
+    images: [
+      {
+        afterParagraph: -1,
+        assetPath: "/covers\\front page.png",
+        alt: "扉絵 <1>",
+      },
+      {
+        afterParagraph: 0,
+        assetPath: "volumes/vol 1.assets/图 1.jpg",
+        alt: "插图",
+      },
+      { afterParagraph: 99, assetPath: "tail\\end image.jpg", alt: "末尾" },
+      { afterParagraph: 0, assetPath: "../evil.png", alt: "bad" },
+    ],
+  });
+  const html = buildChapterHtml(record, "书", { bookKey: "web:novel/测试" });
+  const keyEnc = encodeURIComponent("web:novel/测试");
+  const frontUrl = `/api/books/${keyEnc}/assets/covers/front%20page.png`;
+  const midUrl = `/api/books/${keyEnc}/assets/volumes/vol%201.assets/${
+    encodeURIComponent("图 1.jpg")
+  }`;
+  const tailUrl = `/api/books/${keyEnc}/assets/tail/end%20image.jpg`;
+  const frontFig =
+    `<figure class="nl-figure" data-after-p="-1"><img src="${frontUrl}" alt="扉絵 &lt;1&gt;" loading="lazy" decoding="async" /></figure>`;
+  const midFig =
+    `<figure class="nl-figure" data-after-p="0"><img src="${midUrl}" alt="插图" loading="lazy" decoding="async" /></figure>`;
+  const tailFig =
+    `<figure class="nl-figure" data-after-p="99"><img src="${tailUrl}" alt="末尾" loading="lazy" decoding="async" /></figure>`;
+
+  const p0Index = html.indexOf('id="nl-p-0"');
+  const p1Index = html.indexOf('id="nl-p-1"');
+  const frontIndex = html.indexOf(frontFig);
+  const midIndex = html.indexOf(midFig);
+  const tailIndex = html.indexOf(tailFig);
+  assert(frontIndex >= 0, "front figure emitted");
+  assert(midIndex >= 0, "mid figure emitted");
+  assert(tailIndex >= 0, "tail figure emitted");
+  assert(frontIndex < p0Index, "afterParagraph -1 appears before paragraph 0");
+  assert(p0Index < midIndex && midIndex < p1Index, "afterParagraph 0 follows pair 0");
+  assert(
+    p1Index < tailIndex && tailIndex < html.indexOf("</main>"),
+    "afterParagraph past end appears at end of main",
+  );
+  assertNotIncludes(html, "evil.png");
+
+  const imageOnly = buildChapterHtml(
+    baseRecord({
+      paragraphs: [],
+      images: [{ afterParagraph: -1, assetPath: "front.jpg", alt: "only" }],
+    }),
+    "书",
+    { bookKey: "local:x" },
+  );
+  assertIncludes(
+    imageOnly,
+    '<main class="nl-ch-body">\n<figure class="nl-figure" data-after-p="-1"><img src="/api/books/local%3Ax/assets/front.jpg" alt="only" loading="lazy" decoding="async" /></figure>\n</main>',
+  );
+
+  assertEquals(
+    buildBookAssetUrl("k", "\\volumes\\a b.png"),
+    "/api/books/k/assets/volumes/a%20b.png",
+  );
+  assertEquals(buildBookAssetUrl("k", "/a/b.png"), "/api/books/k/assets/a/b.png");
+  assertEquals(buildBookAssetUrl("k", "../x.png"), "");
+  assertEquals(buildBookAssetUrl("k", ""), "");
+  assertNotIncludes(buildChapterHtml(record, "书"), "nl-figure");
+});
+
+Deno.test("buildChapterHtml: volume cover banner when enabled with safe URL", () => {
+  const record = baseRecord({
+    volumeTitleZh: "第一卷 <上>",
+    paragraphs: ["p"],
+  });
+  const coverUrl = "/api/books/k/cover?volumeKey=v1";
+  const html = buildChapterHtml(record, "书名", {
+    bookKey: "k",
+    showVolumeCover: true,
+    volumeCoverUrl: coverUrl,
+  });
+  assertIncludes(
+    html,
+    `<figure class="nl-vol-cover"><img src="${coverUrl}" alt="第一卷 &lt;上&gt;" loading="eager" decoding="async" /></figure><header class="nl-ch-head">`,
+  );
+  assertNotIncludes(
+    buildChapterHtml(record, "书名", {
+      bookKey: "k",
+      showVolumeCover: false,
+      volumeCoverUrl: coverUrl,
+    }),
+    "nl-vol-cover",
+  );
+  assertNotIncludes(
+    buildChapterHtml(record, "书名", {
+      bookKey: "k",
+      showVolumeCover: true,
+      volumeCoverUrl: "javascript:alert(1)",
+    }),
+    "nl-vol-cover",
+  );
+  assertIncludes(
+    buildChapterHtml(record, "书名", {
+      bookKey: "k",
+      showVolumeCover: true,
+      volumeCoverUrl: "blob:https://example.test/1",
+    }),
+    '<figure class="nl-vol-cover">',
+  );
+
+  // Absolute origin resolution for blob: iframe compatibility
+  const absHtml = buildChapterHtml(
+    baseRecord({
+      volumeTitleZh: "第一卷",
+      paragraphs: ["p0"],
+      images: [{ afterParagraph: 0, assetPath: "volumes/v1.assets/img-001.svg", alt: "插画" }],
+    }),
+    "书名",
+    {
+      bookKey: "wenku:w1",
+      showVolumeCover: true,
+      volumeCoverUrl: "/api/books/wenku%3Aw1/cover?volumeKey=v1",
+      assetBaseOrigin: "http://127.0.0.1:18787",
+    },
+  );
+  assertIncludes(
+    absHtml,
+    '<figure class="nl-vol-cover"><img src="http://127.0.0.1:18787/api/books/wenku%3Aw1/cover?volumeKey=v1"',
+  );
+  assertIncludes(
+    absHtml,
+    '<figure class="nl-figure" data-after-p="0"><img src="http://127.0.0.1:18787/api/books/wenku%3Aw1/assets/volumes/v1.assets/img-001.svg"',
+  );
+});
+
+Deno.test("range_ticks: Foliate manifest fractions, decimation at 1500 chapters, lookup", () => {
+  const sections: ChapterManifestEntry[] = [
+    {
+      sectionIndex: 0,
+      chapterId: "c0",
+      volumeKey: "v1",
+      volumeTitle: "Vol 1",
+      volumeTitleZh: "第一卷",
+      titleZh: "第一章",
+      titleJp: "一",
+      size: 10,
+      hasJp: true,
+      hasGpt: false,
+      hasSakura: false,
+    },
+    {
+      sectionIndex: 1,
+      chapterId: "c1",
+      volumeKey: "v1",
+      volumeTitle: "Vol 1",
+      volumeTitleZh: "第一卷",
+      titleZh: "第二章",
+      titleJp: "二",
+      size: 512,
+      hasJp: true,
+      hasGpt: false,
+      hasSakura: false,
+    },
+    {
+      sectionIndex: 2,
+      chapterId: "c2",
+      volumeKey: "v2",
+      volumeTitle: "Vol 2",
+      volumeTitleZh: "第二卷",
+      titleZh: "第三章",
+      titleJp: "三",
+      size: 768,
+      hasJp: true,
+      hasGpt: false,
+      hasSakura: false,
+    },
+    {
+      sectionIndex: 3,
+      chapterId: "c3",
+      volumeKey: "v2",
+      volumeTitle: "Vol 2",
+      volumeTitleZh: "第二卷",
+      titleZh: "第四章",
+      titleJp: "四",
+      size: 256,
+      hasJp: true,
+      hasGpt: false,
+      hasSakura: false,
+    },
+  ];
+  const raw = computeManifestRangeTicks(sections);
+  // Foliate clamps size to >= 256: [256, 512, 768, 256] -> total 1792.
+  const total = 256 + 512 + 768 + 256;
+  assertEquals(raw.length, 4);
+  const before = [0, 256, 256 + 512, 256 + 512 + 768];
+  for (let i = 0; i < raw.length; i++) {
+    assert(
+      Math.abs(raw[i].fraction - before[i] / total) < 1e-12,
+      `byte-weighted fraction ${i}`,
+    );
+  }
+  assertEquals(raw.map((t) => t.kind), [
+    "volume",
+    "chapter",
+    "volume",
+    "chapter",
+  ]);
+  assertEquals(raw[0].volumeTitle, "第一卷");
+  assertEquals(raw[0].label, "第一章");
+  assertEquals(raw[2].volumeTitle, "第二卷");
+  assertEquals(raw[2].label, "第三章");
+  assertEquals(raw[1].sectionIndex, 1);
+
+  assertEquals(lookupTickAtFraction(raw, -5), raw[0]);
+  assertEquals(lookupTickAtFraction(raw, 0), raw[0]);
+  assertEquals(lookupTickAtFraction(raw, raw[1].fraction), raw[1]);
+  assertEquals(lookupTickAtFraction(raw, raw[2].fraction - 1e-4), raw[1]);
+  assertEquals(lookupTickAtFraction(raw, raw[2].fraction), raw[2]);
+  assertEquals(lookupTickAtFraction(raw, raw[2].fraction + 1e-4), raw[2]);
+  assertEquals(lookupTickAtFraction(raw, 2), raw[3]);
+  assertEquals(lookupTickAtFraction([], 0.5), null);
+
+  const epub = computeEpubRangeTicks(
+    [0, 0.4, 0.75, 1],
+    new Map([[1, "第二话"]]),
+  );
+  assertEquals(epub.length, 3, "trailing 1.0 sentinel omitted");
+  assertEquals(epub.every((t) => t.kind === "chapter"), true);
+  assertEquals(epub[1].label, "第二话");
+  assertEquals(epub[2].label, "第 3 节");
+  assertEquals(epub[2].fraction, 0.75);
+
+  const denseSections: ChapterManifestEntry[] = Array.from(
+    { length: 1500 },
+    (_, i) => ({
+      sectionIndex: i,
+      chapterId: `d${i}`,
+      volumeKey: `vol-${Math.floor(i / 300)}`,
+      volumeTitle: `Vol ${Math.floor(i / 300) + 1}`,
+      volumeTitleZh: `第${Math.floor(i / 300) + 1}卷`,
+      titleZh: `第${i + 1}章`,
+      titleJp: null,
+      size: 1000,
+      hasJp: true,
+      hasGpt: true,
+      hasSakura: false,
+    }),
+  );
+  const denseRaw = computeManifestRangeTicks(denseSections);
+  assertEquals(denseRaw.length, 1500);
+  const denseDecimated = decimateRangeTicks(denseRaw);
+  const volTicks = denseDecimated.filter((t) => t.kind === "volume");
+  assertEquals(volTicks.length, 5, "all volume boundaries preserved");
+  assertEquals(volTicks.map((t) => t.label), [
+    "第1章",
+    "第301章",
+    "第601章",
+    "第901章",
+    "第1201章",
+  ]);
+  const chapterTicks = denseDecimated.filter((t) => t.kind === "chapter");
+  assert(
+    chapterTicks.length <= 80,
+    `chapter ticks decimated to <= 80 (got ${chapterTicks.length})`,
+  );
+  assert(chapterTicks.length >= 40, "dense book retains useful chapter ticks");
+  for (const chapter of chapterTicks) {
+    for (const volume of volTicks) {
+      assert(
+        Math.abs(chapter.fraction - volume.fraction) >= 0.008 - 1e-12,
+        "chapter tick never collides with kept volume tick",
+      );
+    }
+  }
+  for (let i = 1; i < denseDecimated.length; i++) {
+    assert(
+      denseDecimated[i].fraction >= denseDecimated[i - 1].fraction - 1e-12,
+      "ticks sorted ascending",
+    );
+  }
+
+  const tieTicks = decimateRangeTicks([
+    { fraction: 0.5, kind: "chapter", label: "ch" },
+    { fraction: 0.5, kind: "volume", label: "vol" },
+  ], { volumeCollisionGap: 0 });
+  assertEquals(tieTicks.map((t) => t.kind), ["chapter", "volume"]);
+
+  const manyVolumes = Array.from({ length: 100 }, (_, i) => ({
+    fraction: i / 100,
+    kind: "volume" as const,
+    label: `V${i}`,
+  }));
+  const cutVolumes = decimateRangeTicks(manyVolumes, { maxVolumeTicks: 10 });
+  assert(cutVolumes.length <= 10, "volume ticks decimated when dense");
+  assertEquals(cutVolumes[0].fraction, 0);
+  assertEquals(cutVolumes[cutVolumes.length - 1].fraction, 0.99);
 });
 
 // Keep type imports used in strict Deno type-checking of this test file.

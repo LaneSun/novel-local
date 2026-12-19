@@ -1,12 +1,28 @@
 // 52px Write.as editorial masthead: serif wordmark, quiet text nav with a
-// crisp 2px active underline, live sync indicator, + 导入, and theme cycle.
+// crisp 2px active underline, live dual-lane sync indicator, 导入, and theme cycle.
 
 import { A, useLocation } from "@solidjs/router";
+import { Moon, Plus, Sun } from "lucide-solid";
 import { Show } from "solid-js";
+import type { SyncLaneSnapshotDto } from "@shared/api.ts";
 import { THEME_PALETTES } from "@shared/prefs.ts";
 import { useLibraryStore } from "../../stores/library.ts";
 import { usePrefs } from "../../stores/prefs.ts";
 import { useSyncStore } from "../../stores/sync.ts";
+
+function laneProgressLabel(
+  lane: SyncLaneSnapshotDto | null | undefined,
+  name: string,
+): string {
+  const job = lane?.activeJob ?? null;
+  if (!job) return "";
+  if (job.status === "paused") return `${name} 已暂停`;
+  if (job.booksTotal > 0) return `${name} ${job.booksChecked}/${job.booksTotal}`;
+  if (job.currentUnitTotal > 0) {
+    return `${name} ${job.currentUnitDone}/${job.currentUnitTotal}`;
+  }
+  return `${name} 同步中`;
+}
 
 export function Masthead() {
   const location = useLocation();
@@ -31,18 +47,22 @@ export function Masthead() {
         : "border-transparent text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]",
     ].join(" ");
 
-  const activeJob = () => syncStore.sync()?.activeJob ?? null;
+  const webLane = () => syncStore.webLane();
+  const wenkuLane = () => syncStore.wenkuLane();
+  const manualRetryCount = () => syncStore.manualRetryQueue().length;
+  const activeLaneJobs = () =>
+    [webLane().activeJob, wenkuLane().activeJob].filter((
+      job,
+    ): job is NonNullable<typeof job> => job !== null && job !== undefined);
+  const hasActiveLane = () => activeLaneJobs().length > 0;
+  const hasRunningLane = () =>
+    activeLaneJobs().some((job) => job.status === "running");
 
-  const progressLabel = () => {
-    const job = activeJob();
-    if (!job) return "";
-    if (job.status === "paused") return "已暂停";
-    if (job.booksTotal > 0) return `${job.booksChecked}/${job.booksTotal}`;
-    if (job.currentUnitTotal > 0) {
-      return `${job.currentUnitDone}/${job.currentUnitTotal}`;
-    }
-    return "同步中";
-  };
+  const laneSummary = () =>
+    [
+      laneProgressLabel(webLane(), "Web"),
+      laneProgressLabel(wenkuLane(), "文库"),
+    ].filter(Boolean).join(" · ");
 
   const isDarkTheme = () => {
     const theme = prefsStore.prefs().theme;
@@ -87,22 +107,26 @@ export function Masthead() {
               aria-current={isSyncActive() ? "page" : undefined}
             >
               <span>同步</span>
-              <Show when={activeJob()}>
-                {(job) => (
-                  <>
-                    <span
-                      class={`inline-block h-[5px] w-[5px] shrink-0 ${
-                        job().status === "paused"
-                          ? "bg-[var(--ink-muted)]"
-                          : "animate-pulse bg-[var(--accent-brand)]"
-                      }`}
-                      aria-hidden="true"
-                    />
-                    <span class="tabular-nums text-[10px] font-normal text-[var(--ink-muted)]">
-                      {progressLabel()}
-                    </span>
-                  </>
-                )}
+              <Show when={hasActiveLane()}>
+                <span
+                  class={`inline-block h-[5px] w-[5px] shrink-0 ${
+                    hasRunningLane()
+                      ? "animate-pulse bg-[var(--accent-brand)]"
+                      : "bg-[var(--ink-muted)]"
+                  }`}
+                  aria-hidden="true"
+                />
+                <span class="tabular-nums text-[10px] font-normal text-[var(--ink-muted)]">
+                  {laneSummary()}
+                </span>
+              </Show>
+              <Show when={!hasActiveLane() && manualRetryCount() > 0}>
+                <span
+                  class="inline-flex items-center bg-[var(--bg-surface)] px-1.5 py-0.5 text-[10px] tabular-nums"
+                  style={{ color: "var(--ink-sakura)" }}
+                >
+                  待重试 {manualRetryCount()}
+                </span>
               </Show>
             </A>
             <A
@@ -118,19 +142,42 @@ export function Masthead() {
             <button
               type="button"
               onClick={() => library.openImportModal()}
-              class="whitespace-nowrap px-1.5 py-1 text-[12px] text-[var(--ink-secondary)] transition-colors hover:bg-[var(--bg-surface)] hover:text-[var(--ink-primary)] sm:px-2 sm:text-[13px]"
+              class="inline-flex items-center gap-1 whitespace-nowrap px-1.5 py-1 text-[12px] text-[var(--ink-secondary)] transition-colors hover:bg-[var(--bg-surface)] hover:text-[var(--ink-primary)] sm:px-2 sm:text-[13px]"
               title="导入本地 EPUB / TXT"
             >
-              + 导入
+              <Plus
+                size={14}
+                strokeWidth={1.5}
+                class="shrink-0"
+                aria-hidden="true"
+              />
+              <span>导入</span>
             </button>
             <button
               type="button"
               onClick={cycleTheme}
-              class="inline-flex h-8 w-8 shrink-0 items-center justify-center text-[14px] leading-none text-[var(--ink-secondary)] transition-colors hover:bg-[var(--bg-surface)] hover:text-[var(--ink-primary)]"
+              class="inline-flex h-8 w-8 shrink-0 items-center justify-center text-[var(--ink-secondary)] transition-colors hover:bg-[var(--bg-surface)] hover:text-[var(--ink-primary)]"
               aria-label={isDarkTheme() ? "切换到浅色主题" : "切换到深色主题"}
               title={isDarkTheme() ? "切换到浅色主题" : "切换到深色主题"}
             >
-              <span aria-hidden="true">{isDarkTheme() ? "☀" : "☾"}</span>
+              <Show
+                when={isDarkTheme()}
+                fallback={
+                  <Moon
+                    size={15}
+                    strokeWidth={1.5}
+                    class="shrink-0"
+                    aria-hidden="true"
+                  />
+                }
+              >
+                <Sun
+                  size={15}
+                  strokeWidth={1.5}
+                  class="shrink-0"
+                  aria-hidden="true"
+                />
+              </Show>
             </button>
           </div>
         </div>

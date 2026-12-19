@@ -1,6 +1,7 @@
 // Window-level drag & drop anywhere outside the reader (/read/*).
 // Drops .epub / .txt files into the shared library import modal.
 
+import { Upload } from "lucide-solid";
 import { Show, createSignal, onCleanup, onMount } from "solid-js";
 import { Portal } from "solid-js/web";
 import { useLibraryStore } from "../../stores/library.ts";
@@ -129,6 +130,12 @@ export function GlobalDropzone(props: GlobalDropzoneProps) {
           <div class="text-[10px] uppercase tracking-[0.24em] text-[var(--ink-muted)]">
             Import
           </div>
+          <Upload
+            size={20}
+            strokeWidth={1.5}
+            class="shrink-0 text-[var(--ink-secondary)]"
+            aria-hidden="true"
+          />
           <div class="editorial-title text-[22px] font-medium text-[var(--ink-primary)] sm:text-[28px]">
             松开以导入 EPUB 或 TXT 书籍
           </div>

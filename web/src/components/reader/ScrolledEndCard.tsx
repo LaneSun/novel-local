@@ -2,6 +2,7 @@
 // scrolled flow when the user reaches the end of a section.
 
 import { A } from "@solidjs/router";
+import { ArrowRight } from "lucide-solid";
 import { Show } from "solid-js";
 
 export interface ScrolledEndCardProps {
@@ -64,9 +65,15 @@ export function ScrolledEndCard(props: ScrolledEndCardProps) {
               <button
                 type="button"
                 onClick={() => props.onNextSection()}
-                class="max-w-[240px] truncate border border-[var(--ink-primary)] bg-[var(--ink-primary)] px-3 py-1.5 text-[12px] text-[var(--bg-canvas)] transition-colors hover:bg-[var(--bg-canvas)] hover:text-[var(--ink-primary)]"
+                class="inline-flex max-w-[240px] items-center gap-1 truncate border border-[var(--ink-primary)] bg-[var(--ink-primary)] px-3 py-1.5 text-[12px] text-[var(--bg-canvas)] transition-colors hover:bg-[var(--bg-canvas)] hover:text-[var(--ink-primary)]"
               >
-                下一章 →
+                <span class="truncate">下一章</span>
+                <ArrowRight
+                  size={14}
+                  strokeWidth={1.5}
+                  class="shrink-0"
+                  aria-hidden="true"
+                />
               </button>
             </Show>
 
@@ -75,10 +82,16 @@ export function ScrolledEndCard(props: ScrolledEndCardProps) {
                 <button
                   type="button"
                   onClick={() => props.onNextVolume?.(vol().volumeKey)}
-                  class="max-w-[240px] truncate border border-[var(--ink-primary)] bg-[var(--ink-primary)] px-3 py-1.5 text-[12px] text-[var(--bg-canvas)] transition-colors hover:bg-[var(--bg-canvas)] hover:text-[var(--ink-primary)]"
+                  class="inline-flex max-w-[240px] items-center gap-1 truncate border border-[var(--ink-primary)] bg-[var(--ink-primary)] px-3 py-1.5 text-[12px] text-[var(--bg-canvas)] transition-colors hover:bg-[var(--bg-canvas)] hover:text-[var(--ink-primary)]"
                   title={`下一卷：${vol().title}`}
                 >
-                  下一卷 · {vol().title}
+                  <span class="truncate">下一卷 · {vol().title}</span>
+                  <ArrowRight
+                    size={14}
+                    strokeWidth={1.5}
+                    class="shrink-0"
+                    aria-hidden="true"
+                  />
                 </button>
               )}
             </Show>

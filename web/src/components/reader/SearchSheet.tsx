@@ -10,6 +10,7 @@ import {
   on,
   onCleanup,
 } from "solid-js";
+import { Search, X } from "lucide-solid";
 import type {
   InBookSearchResponse,
   SearchHitItem,
@@ -232,23 +233,50 @@ export function SearchSheet(props: SearchSheetProps) {
       <div class="min-h-full">
         <div class="sticky top-0 z-10 border-b border-[var(--border-hairline)] bg-[var(--bg-canvas)]">
           <div class="px-3 pb-2 pt-3">
-            <input
-              ref={(el) => {
-                inputRef = el;
-              }}
-              type="search"
-              value={query()}
-              placeholder="搜索本书内容…"
-              aria-label="书内搜索关键词"
-              onInput={(e) => setQuery(e.currentTarget.value)}
-              onKeyDown={(e) => {
-                if (e.key === "Enter") {
-                  e.preventDefault();
-                  submitNow();
-                }
-              }}
-              class="w-full border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2.5 py-2 text-[13px] text-[var(--ink-primary)] outline-none transition-colors placeholder:text-[var(--ink-muted)] focus:border-[var(--ink-primary)]"
-            />
+            <div class="relative">
+              <Search
+                size={14}
+                strokeWidth={1.5}
+                class="pointer-events-none absolute left-2.5 top-1/2 shrink-0 -translate-y-1/2 text-[var(--ink-muted)]"
+                aria-hidden="true"
+              />
+              <input
+                ref={(el) => {
+                  inputRef = el;
+                }}
+                type="search"
+                value={query()}
+                placeholder="搜索本书内容…"
+                aria-label="书内搜索关键词"
+                onInput={(e) => setQuery(e.currentTarget.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    e.preventDefault();
+                    submitNow();
+                  }
+                }}
+                class="w-full border border-[var(--border-hairline)] bg-[var(--bg-surface)] py-2 pl-8 pr-8 text-[13px] text-[var(--ink-primary)] outline-none transition-colors placeholder:text-[var(--ink-muted)] focus:border-[var(--ink-primary)]"
+              />
+              <Show when={query().length > 0}>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setQuery("");
+                    inputRef?.focus();
+                  }}
+                  aria-label="清空搜索关键词"
+                  title="清空"
+                  class="absolute right-1.5 top-1/2 inline-flex h-6 w-6 -translate-y-1/2 items-center justify-center text-[var(--ink-muted)] transition-colors hover:text-[var(--ink-primary)]"
+                >
+                  <X
+                    size={14}
+                    strokeWidth={1.5}
+                    class="shrink-0"
+                    aria-hidden="true"
+                  />
+                </button>
+              </Show>
+            </div>
           </div>
 
           <div class="flex items-center justify-between gap-2 px-3 pb-2.5">

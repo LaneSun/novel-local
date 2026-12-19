@@ -191,6 +191,27 @@ img, svg, video {
   font-size: 0.86em;
   opacity: 0.62;
 }
+.nl-figure,
+.nl-vol-cover {
+  display: block;
+  margin-block: 1.5em;
+  margin-inline: auto;
+  text-align: center;
+  text-indent: 0 !important;
+}
+.nl-vol-cover {
+  margin-block-start: 0;
+  margin-block-end: 1.75em;
+}
+.nl-figure img,
+.nl-vol-cover img {
+  display: block;
+  margin-inline: auto;
+  max-width: 100%;
+  max-height: 75vh;
+  width: auto;
+  height: auto;
+}
 .nl-pair {
   display: block;
   margin-block-end: ${paragraphSpacing}em;

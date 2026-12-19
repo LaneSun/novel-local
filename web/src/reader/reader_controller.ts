@@ -1042,6 +1042,18 @@ export class ReaderEngineController {
     }
   }
 
+  getSectionFractions(): number[] {
+    try {
+      const raw = this.view?.getSectionFractions?.();
+      if (!Array.isArray(raw)) return [];
+      return raw.filter((value: unknown): value is number =>
+        typeof value === "number" && Number.isFinite(value)
+      );
+    } catch {
+      return [];
+    }
+  }
+
   // -------------------------------------------------------------------------
   // Search highlight helper
   // -------------------------------------------------------------------------

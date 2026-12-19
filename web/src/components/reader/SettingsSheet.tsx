@@ -9,6 +9,7 @@ import {
   on,
   type JSX,
 } from "solid-js";
+import { ArrowDown, ArrowUp, Minus, Plus } from "lucide-solid";
 import type { LangKey } from "@shared/models.ts";
 import {
   THEME_ORDER,
@@ -20,6 +21,7 @@ import {
 } from "@shared/prefs.ts";
 import { usePrefs } from "../../stores/prefs.ts";
 import { AdaptiveSheet } from "../layout/AdaptiveSheet.tsx";
+import { EditorialRange } from "../ui/EditorialRange.tsx";
 
 export interface SettingsSheetProps {
   open: boolean;
@@ -129,14 +131,15 @@ function SliderRow(props: {
           {props.valueText}
         </span>
       </div>
-      <input
-        type="range"
+      <EditorialRange
         min={props.min}
         max={props.max}
         step={props.step}
         value={props.value}
-        onInput={(e) => props.onInput(Number(e.currentTarget.value))}
-        class="mt-1.5 w-full cursor-pointer accent-[var(--ink-primary)]"
+        ariaLabel={props.label}
+        ariaValueText={props.valueText}
+        onInput={(value) => props.onInput(value)}
+        class="mt-1.5"
       />
     </div>
   );
@@ -386,7 +389,12 @@ export function SettingsSheet(props: SettingsSheetProps) {
                             onClick={() => moveLayer(index(), -1)}
                             class="inline-flex h-6 w-6 items-center justify-center text-[12px] text-[var(--ink-secondary)] transition-colors hover:bg-[var(--bg-surface)] hover:text-[var(--ink-primary)] disabled:pointer-events-none disabled:opacity-30"
                           >
-                            ↑
+                            <ArrowUp
+                              size={13}
+                              strokeWidth={1.5}
+                              class="shrink-0"
+                              aria-hidden="true"
+                            />
                           </button>
                           <button
                             type="button"
@@ -397,7 +405,12 @@ export function SettingsSheet(props: SettingsSheetProps) {
                             onClick={() => moveLayer(index(), 1)}
                             class="inline-flex h-6 w-6 items-center justify-center text-[12px] text-[var(--ink-secondary)] transition-colors hover:bg-[var(--bg-surface)] hover:text-[var(--ink-primary)] disabled:pointer-events-none disabled:opacity-30"
                           >
-                            ↓
+                            <ArrowDown
+                              size={13}
+                              strokeWidth={1.5}
+                              class="shrink-0"
+                              aria-hidden="true"
+                            />
                           </button>
                         </div>
                       </div>
@@ -543,7 +556,12 @@ export function SettingsSheet(props: SettingsSheetProps) {
                 aria-label="减小字号"
                 class="inline-flex h-8 w-8 shrink-0 items-center justify-center border border-[var(--border-hairline)] text-[14px] leading-none text-[var(--ink-secondary)] transition-colors hover:border-[var(--ink-primary)] hover:text-[var(--ink-primary)] disabled:pointer-events-none disabled:opacity-35"
               >
-                −
+                <Minus
+                  size={14}
+                  strokeWidth={1.5}
+                  class="shrink-0"
+                  aria-hidden="true"
+                />
               </button>
               <span class="min-w-[64px] flex-1 text-center tabular-nums text-[13px] text-[var(--ink-primary)]">
                 {fontSize()} px
@@ -555,18 +573,23 @@ export function SettingsSheet(props: SettingsSheetProps) {
                 aria-label="增大字号"
                 class="inline-flex h-8 w-8 shrink-0 items-center justify-center border border-[var(--border-hairline)] text-[14px] leading-none text-[var(--ink-secondary)] transition-colors hover:border-[var(--ink-primary)] hover:text-[var(--ink-primary)] disabled:pointer-events-none disabled:opacity-35"
               >
-                +
+                <Plus
+                  size={14}
+                  strokeWidth={1.5}
+                  class="shrink-0"
+                  aria-hidden="true"
+                />
               </button>
             </div>
-            <input
-              type="range"
+            <EditorialRange
               min={14}
               max={28}
               step={1}
               value={fontSize()}
-              aria-label="字号"
-              onInput={(e) => setFontSize(Number(e.currentTarget.value))}
-              class="mt-2 w-full cursor-pointer accent-[var(--ink-primary)]"
+              ariaLabel="字号"
+              ariaValueText={`${fontSize()} px`}
+              onInput={(value) => setFontSize(value)}
+              class="mt-2"
             />
             <div class="mt-2">
               <ToggleRow

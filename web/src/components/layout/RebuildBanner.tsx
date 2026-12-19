@@ -1,6 +1,7 @@
 // Quiet hairline status strip under Masthead, visible only while the library
 // index is rebuilding (phase1 / phase2 / reconciling).
 
+import { RefreshCw } from "lucide-solid";
 import { Show } from "solid-js";
 import type { RebuildStateSnapshotDto } from "@shared/api.ts";
 import { useSyncStore } from "../../stores/sync.ts";
@@ -45,6 +46,12 @@ export function RebuildBanner() {
         >
           <div class="mx-auto flex max-w-[1080px] items-center justify-between gap-3 px-4 py-1.5 text-[12px] text-[var(--ink-secondary)] sm:px-6">
             <div class="flex min-w-0 items-center gap-2">
+              <RefreshCw
+                size={13}
+                strokeWidth={1.5}
+                class="shrink-0 animate-spin"
+                aria-hidden="true"
+              />
               <span class="truncate tabular-nums">
                 正在重建索引 ({rebuild().processed} / {rebuild().total})
               </span>
