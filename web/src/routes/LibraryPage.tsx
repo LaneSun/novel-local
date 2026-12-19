@@ -254,7 +254,7 @@ export function LibraryPage() {
               value={library.sort()}
               onChange={(event) => library.setSort(event.currentTarget.value)}
               aria-label="排序方式"
-              class="h-9 border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 text-[12px] text-[var(--ink-primary)] outline-none focus:border-[var(--ink-primary)]"
+              class="h-9 border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 py-1 text-[12px] leading-normal text-[var(--ink-primary)] outline-none focus:border-[var(--ink-primary)]"
             >
               <For each={SORT_OPTIONS}>
                 {(option) => <option value={option.value}>{option.label}</option>}

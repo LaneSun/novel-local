@@ -895,12 +895,12 @@ export class ReaderEngineController {
 
     this.setRendererAttribute(renderer, "margin", "48px");
     this.setRendererAttribute(renderer, "gap", "7%");
-    this.setRendererAttribute(renderer, "max-inline-size", `${prefs.maxWidth}px`);
     this.setRendererAttribute(
       renderer,
       "max-column-count",
       String(effectiveMaxCols),
     );
+    this.setRendererAttribute(renderer, "max-inline-size", `${prefs.maxWidth}px`);
     this.setRendererAttribute(renderer, "flow", prefs.flow);
   }
 

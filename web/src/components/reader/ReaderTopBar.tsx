@@ -7,6 +7,7 @@ import type { TranslationPresetId } from "@shared/prefs.ts";
 
 export interface ReaderTopBarProps {
   visible: boolean;
+  insetRight?: boolean;
   bookKey: string;
   title: string;
   subtitle?: string | null;
@@ -44,7 +45,9 @@ export function ReaderTopBar(props: ReaderTopBarProps) {
 
   return (
     <header
-      class={`fixed left-0 right-0 top-0 z-40 h-[52px] border-b border-[var(--border-hairline)] bg-[var(--bg-canvas)] transition-transform duration-150 ${
+      class={`fixed left-0 top-0 z-40 h-[52px] border-b border-[var(--border-hairline)] bg-[var(--bg-canvas)] transition-[transform,right] duration-150 ${
+        props.insetRight ? "right-0 md:right-[360px]" : "right-0"
+      } ${
         props.visible
           ? "translate-y-0"
           : "-translate-y-full pointer-events-none"

@@ -664,10 +664,12 @@ export class LibraryDb {
     const authors = meta.authors ?? [];
     const authorsJson = JSON.stringify(authors);
     const authorsText = authors.join("\n");
-    const title = meta.title;
     const titleJp = meta.title;
-    const titleZh = meta.titleZh ?? null;
-    const titleSort = (titleZh || title || "").trim().toLowerCase();
+    const titleZh = meta.titleZh && meta.titleZh.trim().length > 0
+      ? meta.titleZh
+      : null;
+    const title = titleZh ?? titleJp;
+    const titleSort = (title || titleJp || "").trim().toLowerCase();
     const keywordsText = (meta.keywords ?? []).join("\n");
     const introduction = meta.introduction ?? "";
     const remoteVolumes = meta.remoteVolumes ?? [];

@@ -18,6 +18,7 @@ export interface UndoJumpState {
 
 export interface ReaderBottomBarProps {
   visible: boolean;
+  insetRight?: boolean;
   sectionIndex: number;
   sectionCount: number;
   fraction: number;
@@ -70,7 +71,9 @@ export function ReaderBottomBar(props: ReaderBottomBarProps) {
 
   return (
     <footer
-      class={`fixed bottom-0 left-0 right-0 z-40 border-t border-[var(--border-hairline)] bg-[var(--bg-canvas)] pb-[env(safe-area-inset-bottom)] transition-transform duration-150 ${
+      class={`fixed bottom-0 left-0 z-40 border-t border-[var(--border-hairline)] bg-[var(--bg-canvas)] pb-[env(safe-area-inset-bottom)] transition-[transform,right] duration-150 ${
+        props.insetRight ? "right-0 md:right-[360px]" : "right-0"
+      } ${
         props.visible
           ? "translate-y-0"
           : "translate-y-full pointer-events-none"

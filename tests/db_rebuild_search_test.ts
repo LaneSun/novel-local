@@ -802,7 +802,9 @@ Deno.test("cold rebuild after deleting .cache restores books, folders, TOCs, off
       const wenkuSummary = libraryDb.getBookSummary(fx.wenkuKey);
       assert.ok(wenkuSummary);
       assert.equal(wenkuSummary.kind, "wenku");
-      assert.equal(wenkuSummary.title, "テスト文庫");
+      assert.equal(wenkuSummary.title, "测试文库");
+      assert.equal(wenkuSummary.titleJp, "テスト文庫");
+      assert.equal(wenkuSummary.titleZh, "测试文库");
       assert.equal(wenkuSummary.authors.length, 1);
       assert.equal(wenkuSummary.hasCover, true);
       assert.ok(wenkuSummary.coverEtag && wenkuSummary.coverEtag.length > 0);

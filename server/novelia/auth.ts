@@ -9,7 +9,7 @@ import { join } from "@std/path";
 import type { AuthState, AuthStatusDto } from "@shared/api.ts";
 
 const SESSION_FILENAME = "novelia-session.json";
-const DEFAULT_AUTH_BASE_URL = "https://auth.novelia.cc";
+const DEFAULT_AUTH_BASE_URL = "https://auth.novelia.cc/api";
 
 export class RedactedSecret {
   #value: string;

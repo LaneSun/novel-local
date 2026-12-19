@@ -968,7 +968,12 @@ export function ReaderPage() {
       data-theme={prefsStore.prefs().theme}
       class="fixed inset-0 flex flex-col overflow-hidden bg-[var(--bg-canvas)] text-[var(--ink-primary)] select-none"
     >
-      <div ref={viewportRef} class="relative h-full w-full overflow-hidden" />
+      <div
+        ref={viewportRef}
+        class={`relative flex-1 overflow-hidden ${
+          activeSheet() === "settings" ? "md:mr-[360px]" : ""
+        }`}
+      />
 
       <Show when={loading() && !error()}>
         <div class="pointer-events-none absolute inset-0 z-20 flex items-center justify-center bg-[var(--bg-canvas)]">
@@ -1013,6 +1018,7 @@ export function ReaderPage() {
 
       <ReaderTopBar
         visible={chromeVisible()}
+        insetRight={activeSheet() === "settings"}
         bookKey={bookKey()}
         title={manifest()?.title ?? ""}
         subtitle={chapterLabel()}
@@ -1026,6 +1032,7 @@ export function ReaderPage() {
 
       <ReaderBottomBar
         visible={chromeVisible()}
+        insetRight={activeSheet() === "settings"}
         sectionIndex={currentSectionIndex()}
         sectionCount={sectionCount()}
         fraction={currentFraction()}

@@ -427,7 +427,14 @@ export class Paginator extends HTMLElement {
         'max-inline-size', 'max-block-size', 'max-column-count',
     ]
     #root = this.attachShadow({ mode: 'closed' })
-    #observer = new ResizeObserver(() => this.render())
+    #resizeRaf = 0
+    #observer = new ResizeObserver(() => {
+        if (this.#resizeRaf) cancelAnimationFrame(this.#resizeRaf)
+        this.#resizeRaf = requestAnimationFrame(() => {
+            this.#resizeRaf = 0
+            this.render()
+        })
+    })
     #top
     #background
     #container
@@ -634,8 +641,6 @@ export class Paginator extends HTMLElement {
             case 'margin':
             case 'max-block-size':
             case 'max-column-count':
-                this.#top.style.setProperty('--_' + name, value)
-                break
             case 'max-inline-size':
                 // needs explicit `render()` as it doesn't necessarily resize
                 this.#top.style.setProperty('--_' + name, value)
@@ -1124,8 +1129,12 @@ export class Paginator extends HTMLElement {
         this.#view.document.defaultView.focus()
     }
     destroy() {
-        this.#observer.unobserve(this)
-        this.#view.destroy()
+        if (this.#resizeRaf) {
+            cancelAnimationFrame(this.#resizeRaf)
+            this.#resizeRaf = 0
+        }
+        this.#observer.disconnect()
+        this.#view?.destroy()
         this.#view = null
         this.sections[this.#index]?.unload?.()
         this.#mediaQuery.removeEventListener('change', this.#mediaQueryListener)
