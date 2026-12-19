@@ -1,0 +1,117 @@
+// Fixed 52px Write.as reader top bar: back link, truncated book/chapter title,
+// optional multi-language preset cycle, and quiet TOC / search / settings actions.
+
+import { A } from "@solidjs/router";
+import { Show } from "solid-js";
+import type { TranslationPresetId } from "@shared/prefs.ts";
+
+export interface ReaderTopBarProps {
+  visible: boolean;
+  bookKey: string;
+  title: string;
+  subtitle?: string | null;
+  isMultiLang: boolean;
+  translationPreset: TranslationPresetId;
+  onCycleTranslation: () => void;
+  onOpenToc: () => void;
+  onOpenSearch: () => void;
+  onOpenSettings: () => void;
+}
+
+function presetLabel(preset: TranslationPresetId): string {
+  switch (preset) {
+    case "zh":
+      return "仅中文";
+    case "zh-jp":
+      return "中+日";
+    case "dual-zh":
+      return "双译";
+    case "jp":
+      return "原文";
+    default:
+      return "译文";
+  }
+}
+
+export function ReaderTopBar(props: ReaderTopBarProps) {
+  const subtitle = () => {
+    const raw = props.subtitle;
+    return typeof raw === "string" ? raw.trim() : "";
+  };
+
+  const actionClass =
+    "inline-flex h-7 items-center whitespace-nowrap px-1.5 text-[12px] text-[var(--ink-secondary)] transition-colors hover:bg-[var(--bg-surface)] hover:text-[var(--ink-primary)] sm:px-2";
+
+  return (
+    <header
+      class={`fixed left-0 right-0 top-0 z-40 h-[52px] border-b border-[var(--border-hairline)] bg-[var(--bg-canvas)] transition-transform duration-150 ${
+        props.visible
+          ? "translate-y-0"
+          : "-translate-y-full pointer-events-none"
+      }`}
+      aria-hidden={!props.visible}
+    >
+      <div class="mx-auto flex h-[52px] max-w-[1080px] items-center justify-between gap-2 px-2 sm:gap-3 sm:px-6">
+        <div class="flex min-w-0 flex-1 items-center gap-1.5 sm:gap-3">
+          <A
+            href={`/books/${encodeURIComponent(props.bookKey)}`}
+            class="shrink-0 whitespace-nowrap px-1.5 py-1 text-[12px] text-[var(--ink-secondary)] transition-colors hover:bg-[var(--bg-surface)] hover:text-[var(--ink-primary)]"
+            aria-label="返回书籍详情"
+          >
+            ← 返回
+          </A>
+          <div class="min-w-0 flex-1">
+            <div class="editorial-title truncate text-[13px] font-medium leading-tight text-[var(--ink-primary)] sm:text-[14px]">
+              {props.title}
+            </div>
+            <Show when={subtitle().length > 0}>
+              <div class="truncate text-[10px] leading-tight text-[var(--ink-muted)] sm:text-[11px]">
+                {subtitle()}
+              </div>
+            </Show>
+          </div>
+        </div>
+
+        <div class="flex shrink-0 items-center gap-0.5 sm:gap-1">
+          <Show when={props.isMultiLang}>
+            <button
+              type="button"
+              onClick={() => props.onCycleTranslation()}
+              class="inline-flex h-7 items-center whitespace-nowrap border border-[var(--border-hairline)] px-1.5 text-[11px] text-[var(--ink-secondary)] transition-colors hover:border-[var(--ink-primary)] hover:text-[var(--ink-primary)] sm:px-2 sm:text-[12px]"
+              title="切换译文显示（快捷键 1-4）"
+              aria-label={`切换译文显示，当前：${presetLabel(props.translationPreset)}`}
+            >
+              {presetLabel(props.translationPreset)}
+            </button>
+          </Show>
+          <button
+            type="button"
+            onClick={() => props.onOpenToc()}
+            class={actionClass}
+            title="目录 (T)"
+          >
+            目录
+          </button>
+          <button
+            type="button"
+            onClick={() => props.onOpenSearch()}
+            class={actionClass}
+            title="书内搜索 (F / /)"
+          >
+            搜索
+          </button>
+          <button
+            type="button"
+            onClick={() => props.onOpenSettings()}
+            class={actionClass}
+            title="阅读设置 (S)"
+          >
+            设置
+          </button>
+        </div>
+      </div>
+    </header>
+  );
+}
+
+export default ReaderTopBar;
