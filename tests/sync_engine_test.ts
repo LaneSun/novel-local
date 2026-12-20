@@ -3621,6 +3621,138 @@ Deno.test("sync engine: web chapter downloads honor concurrency up to 8 with det
   }
 });
 
+Deno.test("sync engine: concurrent web books track independent activeBooks progress", async () => {
+  const env = await setupEnv();
+  try {
+    await env.store.patchAppSettings({ sync: { jsonConcurrency: 4 } });
+    const client = new MockNoveliaClient();
+    const bookCount = 4;
+    const outlines: RemoteWebNovelOutline[] = [];
+    for (let i = 0; i < bookCount; i++) {
+      const novelId = `nact${i}`;
+      const titleZh = `并行书${i}`;
+      const outline = makeWebOutline("syosetu", novelId, {
+        titleZh,
+        total: 2,
+        jp: 2,
+        gpt: 2,
+        sakura: 0,
+        updateAt: 1000,
+      });
+      outlines.push(outline);
+      configureSimpleWebBook(client, {
+        novelId,
+        includeFavorite: false,
+        outline,
+        remote: makeWebRemote({
+          titleZh,
+          jp: 2,
+          gpt: 2,
+          sakura: 0,
+          syncAt: 1000,
+        }),
+        chapters: {
+          c1: {
+            titleJp: "一",
+            titleZh: "第一章",
+            paragraphs: ["JP1"],
+            gptParagraphs: ["GPT1"],
+          },
+          c2: {
+            titleJp: "二",
+            titleZh: "第二章",
+            paragraphs: ["JP2"],
+            gptParagraphs: ["GPT2"],
+          },
+        },
+        gptOutline: makeWebTranslateOutline([["c1", "g1"], ["c2", "g2"]]),
+        sakuraOutline: null,
+      });
+    }
+    client.favored = {
+      favoredWeb: [{ id: "fav-active", title: "并行" }],
+      favoredWenku: [],
+    };
+    client.favoredWebByFolder.set("fav-active", outlines);
+
+    const engine = makeEngine(env, client);
+    let maxActiveBooks = 0;
+    const observedKeys = new Set<string>();
+    client.getWebNovelHook = async (providerId, novelId) => {
+      await delay(25);
+      const active = engine.getSnapshot().lanes.web.activeJob?.activeBooks ?? [];
+      if (active.length > maxActiveBooks) maxActiveBooks = active.length;
+      for (const entry of active) observedKeys.add(entry.bookKey);
+      return unwrapMock(
+        client.webNovels.get(`${providerId}:${novelId}`),
+        `webNovel:${providerId}:${novelId}`,
+      );
+    };
+
+    engine.trigger({ scope: "full", lane: "web", mode: "delta" });
+    await engine.waitForIdle();
+
+    assert.ok(
+      maxActiveBooks > 1,
+      `expected multiple activeBooks in snapshot, max=${maxActiveBooks}`,
+    );
+    assert.ok(observedKeys.size > 1);
+
+    type ProgressEvent = Extract<
+      ServerSseEvent,
+      { type: "sync.book_progress" }
+    >;
+    const progressEvents = env.sseEvents.filter(
+      (event): event is ProgressEvent =>
+        event.type === "sync.book_progress",
+    );
+    const concurrentEvents = progressEvents.filter((event) =>
+      (event.activeBooks?.length ?? 0) > 1
+    );
+    assert.ok(
+      concurrentEvents.length > 0,
+      "expected sync.book_progress events with multiple activeBooks",
+    );
+    const eventActiveKeys = new Set<string>();
+    for (const event of concurrentEvents) {
+      for (const entry of event.activeBooks ?? []) {
+        eventActiveKeys.add(entry.bookKey);
+        assert.ok(entry.title.length > 0);
+        assert.ok(entry.stage.length > 0);
+        assert.ok(entry.totalUnits >= entry.completedUnits);
+        assert.ok(Number.isFinite(Date.parse(entry.startedAt)));
+      }
+    }
+    assert.ok(eventActiveKeys.size > 1);
+
+    // Each book keeps its own startedAt across progress updates.
+    const startedAtByBook = new Map<string, string>();
+    for (const event of progressEvents) {
+      for (const entry of event.activeBooks ?? []) {
+        const previous = startedAtByBook.get(entry.bookKey);
+        if (previous === undefined) {
+          startedAtByBook.set(entry.bookKey, entry.startedAt);
+        } else {
+          assert.equal(entry.startedAt, previous);
+        }
+      }
+    }
+
+    const snap = engine.getSnapshot();
+    const finalActiveBooks = snap.lanes.web.activeJob?.activeBooks ?? [];
+    assert.equal(finalActiveBooks.length, 0);
+    assert.equal(snap.lanes.web.activeJob, null);
+    const completedEvent = env.sseEvents.find(
+      (event): event is Extract<ServerSseEvent, { job: unknown }> =>
+        event.type === "sync.job_completed" && event.lane === "web",
+    );
+    assert.ok(completedEvent);
+    assert.equal(completedEvent.job.activeBooks?.length ?? 0, 0);
+  } finally {
+    await env.cleanup();
+  }
+});
+
 Deno.test("sync engine: web book syncing runs concurrently up to 8 with probe-mode circuit breaker", async () => {
   const env = await setupEnv();
   try {

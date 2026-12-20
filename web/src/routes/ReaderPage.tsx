@@ -35,6 +35,14 @@ import {
   computeManifestRangeTicks,
   decimateRangeTicks,
 } from "../reader/range_ticks.ts";
+import {
+  exitReaderFullscreen,
+  getFullscreenElement,
+  isFullscreenSupported,
+  isStandalonePwa,
+  requestReaderFullscreen,
+  subscribeFullscreenChange,
+} from "../reader/fullscreen.ts";
 import ReaderTopBar from "../components/reader/ReaderTopBar.tsx";
 import ReaderBottomBar, {
   type UndoJumpState,
@@ -163,6 +171,10 @@ export function ReaderPage() {
   >(null);
   const [scrolledNearEnd, setScrolledNearEnd] = createSignal(false);
   const [undoJump, setUndoJump] = createSignal<UndoJumpState | null>(null);
+  const [isFullscreen, setIsFullscreen] = createSignal(false);
+  const [fullscreenNotice, setFullscreenNotice] = createSignal<string | null>(
+    null,
+  );
 
   // Non-reactive engine handles and timers.
   let viewportRef: HTMLDivElement | undefined;
@@ -170,6 +182,7 @@ export function ReaderPage() {
   let warmupTimer: ReturnType<typeof setTimeout> | null = null;
   let progressTimer: ReturnType<typeof setTimeout> | null = null;
   let undoTimer: ReturnType<typeof setTimeout> | null = null;
+  let fullscreenNoticeTimer: ReturnType<typeof setTimeout> | null = null;
   let progressDirty = false;
   let loadedBookKey: string | null = null;
   let openRunToken = 0;
@@ -686,6 +699,53 @@ export function ReaderPage() {
     void ctrl.goToFraction(clamp01(fraction));
   }
 
+  function flashFullscreenNotice(text: string): void {
+    if (fullscreenNoticeTimer !== null) {
+      clearTimeout(fullscreenNoticeTimer);
+      fullscreenNoticeTimer = null;
+    }
+    setFullscreenNotice(text);
+    fullscreenNoticeTimer = setTimeout(() => {
+      fullscreenNoticeTimer = null;
+      setFullscreenNotice(null);
+    }, 4000);
+  }
+
+  async function handleToggleFullscreen(): Promise<void> {
+    if (getFullscreenElement() !== null) {
+      await exitReaderFullscreen();
+      return;
+    }
+    if (isFullscreenSupported()) {
+      const ok = await requestReaderFullscreen(document.documentElement);
+      if (ok) {
+        setChromeVisible(false);
+        return;
+      }
+      setChromeVisible(false);
+      try {
+        window.scrollTo(0, 1);
+      } catch {
+        // Ignore scroll failures in constrained environments.
+      }
+      flashFullscreenNotice(
+        "当前浏览器限制网页全屏，可「添加到主屏幕」以隐藏地址栏",
+      );
+      return;
+    }
+    setChromeVisible(false);
+    try {
+      window.scrollTo(0, 1);
+    } catch {
+      // Ignore scroll failures in constrained environments.
+    }
+    if (!isStandalonePwa()) {
+      flashFullscreenNotice(
+        "当前浏览器限制网页全屏，可「添加到主屏幕」以隐藏地址栏",
+      );
+    }
+  }
+
   let pendingCrossVolumeHit: SearchHitSelection | null = null;
 
   function handleSelectSearchHit(hit: SearchHitSelection): void {
@@ -722,6 +782,24 @@ export function ReaderPage() {
       occurrenceInScope: hit.occurrenceInScope,
     });
   }
+
+  onMount(() => {
+    setIsFullscreen(getFullscreenElement() !== null);
+    const unsubscribe = subscribeFullscreenChange((active) => {
+      setIsFullscreen(active);
+    });
+    onCleanup(unsubscribe);
+  });
+
+  onCleanup(() => {
+    if (fullscreenNoticeTimer !== null) {
+      clearTimeout(fullscreenNoticeTimer);
+      fullscreenNoticeTimer = null;
+    }
+    if (getFullscreenElement() !== null) {
+      void exitReaderFullscreen();
+    }
+  });
 
   // -------------------------------------------------------------------------
   // Mount engine + hotkeys + page lifecycle listeners
@@ -1057,10 +1135,12 @@ export function ReaderPage() {
         subtitle={chapterLabel()}
         isMultiLang={isMultiLang()}
         translationPreset={translationPreset()}
+        isFullscreen={isFullscreen()}
         onCycleTranslation={cycleTranslation}
         onOpenToc={() => toggleSheet("toc")}
         onOpenSearch={() => setActiveSheet("search")}
         onOpenSettings={() => toggleSheet("settings")}
+        onToggleFullscreen={() => void handleToggleFullscreen()}
       />
 
       <ReaderBottomBar
@@ -1108,6 +1188,18 @@ export function ReaderPage() {
             {Math.round(clamp01(currentFraction()) * 100)}%
           </span>
         </div>
+      </Show>
+
+      <Show when={fullscreenNotice()}>
+        {(message) => (
+          <div
+            class="pointer-events-none fixed bottom-[calc(env(safe-area-inset-bottom)+18px)] left-1/2 z-50 max-w-[calc(100vw-32px)] -translate-x-1/2 border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3 py-1.5 text-center font-sans text-[12px] leading-snug text-[var(--ink-secondary)] shadow-[0_6px_18px_rgba(0,0,0,0.12)]"
+            role="status"
+            aria-live="polite"
+          >
+            {message()}
+          </div>
+        )}
       </Show>
 
       <SettingsSheet

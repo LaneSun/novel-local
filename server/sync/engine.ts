@@ -7,7 +7,9 @@
 
 import { join } from "@std/path";
 import type {
+  SyncActiveBookProgressDto,
   SyncAutoRetryItemDto,
+  SyncBookStage,
   SyncJobSummaryDto,
   SyncLaneSnapshotDto,
   SyncLaneTriggerItem,
@@ -111,7 +113,7 @@ const CIRCUIT_BREAKER_MESSAGE =
 type SyncScope = "full" | "folder" | "book";
 type JobStatus = SyncJobSummaryDto["status"];
 type JobPhase = SyncJobSummaryDto["phase"];
-type ProgressStage = "metadata" | "chapters" | "downloading_gpt" | "downloading_sakura" | "merging_volume";
+type ProgressStage = SyncBookStage;
 
 const MODE_RANK: Record<SyncMode, number> = {
   delta: 1,
@@ -190,8 +192,8 @@ interface EngineJob {
   paused: boolean;
   cancelRequested: boolean;
   resumeWaiters: Array<() => void>;
-  lastProgressEmitMs: number;
-  lastProgressSignature: string | null;
+  activeBooks: Map<string, SyncActiveBookProgressDto>;
+  lastBookProgressEmit: Map<string, { ms: number; signature: string }>;
   retryOnly?: boolean;
 }
 
@@ -545,8 +547,8 @@ export class SyncEngine {
       paused: false,
       cancelRequested: false,
       resumeWaiters: [],
-      lastProgressEmitMs: 0,
-      lastProgressSignature: null,
+      activeBooks: new Map(),
+      lastBookProgressEmit: new Map(),
     };
   }
 
@@ -865,8 +867,17 @@ export class SyncEngine {
       currentBookStage: job.currentBookStage,
       currentUnitDone: job.currentUnitDone,
       currentUnitTotal: job.currentUnitTotal,
+      activeBooks: this.getActiveBooksSnapshot(job),
       errorMessage: job.errorMessage,
     };
+  }
+
+  private getActiveBooksSnapshot(job: EngineJob): SyncActiveBookProgressDto[] {
+    return Array.from(job.activeBooks.values(), (entry) => ({ ...entry }))
+      .sort((a, b) =>
+        a.startedAt.localeCompare(b.startedAt) ||
+        a.bookKey.localeCompare(b.bookKey)
+      );
   }
 
   private toQueueItem(job: EngineJob): SyncQueueItemDto {
@@ -938,21 +949,33 @@ export class SyncEngine {
     },
     force = false,
   ): void {
+    const now = this.nowDate();
+    const existing = job.activeBooks.get(info.bookKey);
+    job.activeBooks.set(info.bookKey, {
+      bookKey: info.bookKey,
+      title: info.title,
+      stage: info.stage,
+      completedUnits: info.completedUnits,
+      totalUnits: info.totalUnits,
+      startedAt: existing?.startedAt ?? now.toISOString(),
+    });
     job.currentBookKey = info.bookKey;
     job.currentBookTitle = info.title;
     job.currentBookStage = info.stage;
     job.currentUnitDone = info.completedUnits;
     job.currentUnitTotal = info.totalUnits;
 
-    const now = this.nowDate();
-    const signature = `${info.bookKey}\u0000${info.stage}\u0000${info.title}`;
-    const signatureChanged = job.lastProgressSignature !== signature;
-    const elapsed = now.getTime() - job.lastProgressEmitMs;
+    const signature = `${info.stage}\u0000${info.title}`;
+    const last = job.lastBookProgressEmit.get(info.bookKey);
+    const signatureChanged = !last || last.signature !== signature;
+    const elapsed = now.getTime() - (last?.ms ?? 0);
     if (!force && !signatureChanged && elapsed < this.progressEmitIntervalMs) {
       return;
     }
-    job.lastProgressEmitMs = now.getTime();
-    job.lastProgressSignature = signature;
+    job.lastBookProgressEmit.set(info.bookKey, {
+      ms: now.getTime(),
+      signature,
+    });
     const event: ServerSseEvent = {
       type: "sync.book_progress",
       ts: now.toISOString(),
@@ -965,6 +988,43 @@ export class SyncEngine {
       stage: info.stage,
       completedUnits: info.completedUnits,
       totalUnits: info.totalUnits,
+      activeBooks: this.getActiveBooksSnapshot(job),
+    };
+    this.events.publish(event);
+  }
+
+  private clearActiveBook(job: EngineJob, bookKey: string): void {
+    const finished = job.activeBooks.get(bookKey);
+    job.activeBooks.delete(bookKey);
+    job.lastBookProgressEmit.delete(bookKey);
+    const activeBooks = this.getActiveBooksSnapshot(job);
+    if (activeBooks.length > 0) {
+      const first = activeBooks[0];
+      job.currentBookKey = first.bookKey;
+      job.currentBookTitle = first.title;
+      job.currentBookStage = first.stage;
+      job.currentUnitDone = first.completedUnits;
+      job.currentUnitTotal = first.totalUnits;
+    } else {
+      job.currentBookKey = null;
+      job.currentBookTitle = null;
+      job.currentBookStage = null;
+      job.currentUnitDone = 0;
+      job.currentUnitTotal = 0;
+    }
+    const event: ServerSseEvent = {
+      type: "sync.book_progress",
+      ts: this.nowDate().toISOString(),
+      lane: job.lane,
+      jobId: job.jobId,
+      bookKey,
+      title: finished?.title ?? "",
+      booksChecked: job.booksChecked,
+      booksTotal: job.booksTotal,
+      stage: finished?.stage ?? "metadata",
+      completedUnits: finished?.completedUnits ?? 0,
+      totalUnits: finished?.totalUnits ?? 0,
+      activeBooks,
     };
     this.events.publish(event);
   }
@@ -1223,8 +1283,8 @@ export class SyncEngine {
       paused: false,
       cancelRequested: false,
       resumeWaiters: [],
-      lastProgressEmitMs: 0,
-      lastProgressSignature: null,
+      activeBooks: new Map(),
+      lastBookProgressEmit: new Map(),
     };
 
     if (!runtime.activeJob && runtime.queue.length === 0) {
@@ -1444,8 +1504,8 @@ export class SyncEngine {
       paused: false,
       cancelRequested: false,
       resumeWaiters: [],
-      lastProgressEmitMs: 0,
-      lastProgressSignature: null,
+      activeBooks: new Map(),
+      lastBookProgressEmit: new Map(),
       retryOnly: true,
     };
   }
@@ -1654,6 +1714,8 @@ export class SyncEngine {
     );
     const runtime = this.getLane(job.lane);
     if (runtime.activeJob === job) runtime.activeJob = null;
+    job.activeBooks.clear();
+    job.lastBookProgressEmit.clear();
     this.emitJobEvent(eventType, job);
   }
 
@@ -2158,6 +2220,7 @@ export class SyncEngine {
         }
       } finally {
         job.booksChecked += 1;
+        this.clearActiveBook(job, target.bookKey);
       }
     };
 
@@ -2270,53 +2333,57 @@ export class SyncEngine {
       let failureCode: string | null = null;
       let failureMessage: string | null = null;
       try {
-        outcome = item.target.kind === "web"
-          ? await this.processWebBook(
-            job,
-            item.target,
-            item.mode,
-            context,
-            signal,
-          )
-          : await this.processWenkuBook(
-            job,
-            item.target,
-            item.mode,
-            context,
-            signal,
-          );
-        if (outcome.kind === "partial_failure") {
-          failureCode = outcome.code;
-          failureMessage = outcome.message;
+        try {
+          outcome = item.target.kind === "web"
+            ? await this.processWebBook(
+              job,
+              item.target,
+              item.mode,
+              context,
+              signal,
+            )
+            : await this.processWenkuBook(
+              job,
+              item.target,
+              item.mode,
+              context,
+              signal,
+            );
+          if (outcome.kind === "partial_failure") {
+            failureCode = outcome.code;
+            failureMessage = outcome.message;
+          }
+        } catch (err) {
+          if (isAbortError(err) || signal.aborted || job.cancelRequested) {
+            throw err;
+          }
+          const code = getErrorCode(err);
+          if (
+            code === "NSFW_AGE_RESTRICTED" ||
+            code === "NSFW_ACCOUNT_TOO_YOUNG"
+          ) {
+            const idx = runtime.autoRetryQueue.indexOf(item);
+            if (idx >= 0) runtime.autoRetryQueue.splice(idx, 1);
+            this.ensureSyncDb().deleteAutoRetry(item.bookKey);
+            const message = `NSFW age restriction for ${item.target.bookKey}`;
+            this.emitItemWarning(
+              job,
+              item.target.bookKey,
+              "NSFW_ACCOUNT_TOO_YOUNG",
+              message,
+            );
+            this.appendLog(job, "warn", message, {
+              bookKey: item.target.bookKey,
+              code: "NSFW_ACCOUNT_TOO_YOUNG",
+            });
+            this.emitRetryUpdated();
+            continue;
+          }
+          failureCode = code ?? "BOOK_FETCH_ERROR";
+          failureMessage = errorMessage(err);
         }
-      } catch (err) {
-        if (isAbortError(err) || signal.aborted || job.cancelRequested) {
-          throw err;
-        }
-        const code = getErrorCode(err);
-        if (
-          code === "NSFW_AGE_RESTRICTED" ||
-          code === "NSFW_ACCOUNT_TOO_YOUNG"
-        ) {
-          const idx = runtime.autoRetryQueue.indexOf(item);
-          if (idx >= 0) runtime.autoRetryQueue.splice(idx, 1);
-          this.ensureSyncDb().deleteAutoRetry(item.bookKey);
-          const message = `NSFW age restriction for ${item.target.bookKey}`;
-          this.emitItemWarning(
-            job,
-            item.target.bookKey,
-            "NSFW_ACCOUNT_TOO_YOUNG",
-            message,
-          );
-          this.appendLog(job, "warn", message, {
-            bookKey: item.target.bookKey,
-            code: "NSFW_ACCOUNT_TOO_YOUNG",
-          });
-          this.emitRetryUpdated();
-          continue;
-        }
-        failureCode = code ?? "BOOK_FETCH_ERROR";
-        failureMessage = errorMessage(err);
+      } finally {
+        this.clearActiveBook(job, item.bookKey);
       }
 
       if (

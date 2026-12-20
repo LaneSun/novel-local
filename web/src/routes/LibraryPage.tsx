@@ -67,6 +67,7 @@ export function LibraryPage() {
 
   let searchInput: HTMLInputElement | undefined;
   let folderInput: HTMLInputElement | undefined;
+  const [sentinelEl, setSentinelEl] = createSignal<HTMLDivElement | undefined>();
   let unbindHotkeys: (() => void) | null = null;
   let feedbackTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -162,6 +163,51 @@ export function LibraryPage() {
     if (addingFolder() && folderInput) {
       folderInput.focus();
     }
+  });
+
+  function maybeLoadMore(): void {
+    if (library.hasMore() && !library.loading() && !library.loadingMore()) {
+      void library.loadMore();
+    }
+  }
+
+  createEffect(() => {
+    const count = library.items().length;
+    const canLoadMore = library.hasMore() && !library.loading() &&
+      !library.loadingMore();
+    const node = sentinelEl();
+    if (count === 0 || !canLoadMore || !node) return;
+
+    let observer: IntersectionObserver | null = null;
+    if (typeof IntersectionObserver !== "undefined") {
+      observer = new IntersectionObserver(
+        (entries) => {
+          if (entries.some((entry) => entry.isIntersecting)) {
+            maybeLoadMore();
+          }
+        },
+        { rootMargin: "320px 0px" },
+      );
+      observer.observe(node);
+    }
+    onCleanup(() => {
+      observer?.disconnect();
+    });
+
+    queueMicrotask(() => {
+      const current = sentinelEl();
+      if (!current) return;
+      if (!library.hasMore() || library.loading() || library.loadingMore()) {
+        return;
+      }
+      try {
+        if (current.getBoundingClientRect().top <= window.innerHeight + 320) {
+          maybeLoadMore();
+        }
+      } catch {
+        // Ignore measurement failures in non-layout environments.
+      }
+    });
   });
 
   onMount(() => {
@@ -541,7 +587,17 @@ export function LibraryPage() {
       </div>
 
       <div class="flex items-center justify-between gap-3 pb-1 pt-4 text-[12px] text-[var(--ink-muted)]">
-        <span class="tabular-nums">共 {library.total()} 本</span>
+        <span class="tabular-nums">
+          共 {library.total()} 本
+          <Show
+            when={library.items().length > 0 &&
+              library.items().length < library.total()}
+          >
+            <span class="text-[11px] text-[var(--ink-muted)]">
+              {" "}· 已加载 {library.items().length} 本
+            </span>
+          </Show>
+        </span>
         <Show when={library.loading()}>
           <span class="text-[11px]">加载中…</span>
         </Show>
@@ -619,6 +675,34 @@ export function LibraryPage() {
             </For>
           </div>
         </Show>
+
+        <div ref={setSentinelEl} class="h-px w-full" aria-hidden="true" />
+
+        <div class="flex flex-col items-center gap-2 py-6 text-center text-[12px] text-[var(--ink-muted)]">
+          <Show when={library.loadingMore()}>
+            <span class="tabular-nums">
+              正在加载更多… ({library.items().length} / {library.total()})
+            </span>
+          </Show>
+          <Show when={!library.loadingMore() && library.hasMore()}>
+            <button
+              type="button"
+              onClick={() => void library.loadMore()}
+              class="border-t border-[var(--border-hairline)] px-3 pt-1.5 text-[12px] text-[var(--ink-secondary)] transition-colors hover:text-[var(--ink-primary)]"
+            >
+              加载更多（剩余{" "}
+              {Math.max(0, library.total() - library.items().length)} 本）
+            </button>
+          </Show>
+          <Show
+            when={!library.loadingMore() && !library.hasMore() &&
+              library.total() > 48}
+          >
+            <span class="tabular-nums">
+              已全部加载 · 共 {library.total()} 本
+            </span>
+          </Show>
+        </div>
       </Show>
     </div>
   );

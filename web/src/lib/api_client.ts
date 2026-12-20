@@ -197,6 +197,8 @@ export const api = {
       folderId?: string;
       translation?: string;
       sort?: string;
+      limit?: number;
+      offset?: number;
     },
   ): Promise<LibraryListResponse> {
     const qs = buildQuery([
@@ -205,6 +207,8 @@ export const api = {
       ["folderId", params?.folderId],
       ["translation", params?.translation],
       ["sort", params?.sort],
+      ["limit", params?.limit],
+      ["offset", params?.offset],
     ]);
     return request<LibraryListResponse>(`/api/books${qs}`);
   },

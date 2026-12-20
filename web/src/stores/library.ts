@@ -15,11 +15,14 @@ export type FolderWithCount = FolderDefinition & { count: number };
 
 const QUERY_DEBOUNCE_MS = 200;
 const SYNC_REFRESH_THROTTLE_MS = 1500;
+const LIBRARY_PAGE_SIZE = 48;
 
 const [items, setItems] = createSignal<BookSummaryDto[]>([]);
 const [total, setTotal] = createSignal<number>(0);
 const [folders, setFolders] = createSignal<FolderWithCount[]>([]);
 const [loading, setLoading] = createSignal<boolean>(false);
+const [loadingMore, setLoadingMore] = createSignal<boolean>(false);
+const [hasMore, setHasMore] = createSignal<boolean>(false);
 const [error, setError] = createSignal<string | null>(null);
 
 const [query, setQuerySignal] = createSignal<string>("");
@@ -36,6 +39,7 @@ const [pendingImportFile, setPendingImportFile] = createSignal<File | null>(
 
 let searchTimer: ReturnType<typeof setTimeout> | null = null;
 let fetchSeq = 0;
+let loadingMoreInFlight = false;
 
 function errorMessage(err: unknown): string {
   if (err instanceof ApiClientError) return err.message;
@@ -77,19 +81,33 @@ function buildListParams(): {
   return params;
 }
 
-async function fetchBooks(): Promise<void> {
+async function fetchBooks(
+  options?: { preserveLoadedCount?: boolean; silent?: boolean },
+): Promise<void> {
   clearSearchTimer();
   const seq = ++fetchSeq;
-  setLoading(true);
+  const preserveLoadedCount = options?.preserveLoadedCount === true;
+  const silent = options?.silent === true;
+  const limit = preserveLoadedCount
+    ? Math.min(200, Math.max(LIBRARY_PAGE_SIZE, items().length))
+    : LIBRARY_PAGE_SIZE;
+  if (!silent) setLoading(true);
   try {
-    const res = await api.listBooks(buildListParams());
+    const res = await api.listBooks({
+      ...buildListParams(),
+      limit,
+      offset: 0,
+    });
     if (seq !== fetchSeq) return;
     const list = Array.isArray(res.items) ? res.items : [];
-    setItems(list);
-    setTotal(
+    const totalVal =
       typeof res.total === "number" && Number.isFinite(res.total)
         ? res.total
-        : list.length,
+        : list.length;
+    setItems(list);
+    setTotal(totalVal);
+    setHasMore(
+      typeof res.hasMore === "boolean" ? res.hasMore : list.length < totalVal,
     );
     if (Array.isArray(res.folders)) setFolders(res.folders);
     setError(null);
@@ -98,6 +116,53 @@ async function fetchBooks(): Promise<void> {
     setError(errorMessage(err));
   } finally {
     if (seq === fetchSeq) setLoading(false);
+  }
+}
+
+async function loadMore(): Promise<void> {
+  if (loading() || loadingMore() || loadingMoreInFlight || !hasMore()) return;
+  loadingMoreInFlight = true;
+  const seq = fetchSeq;
+  const offset = items().length;
+  setLoadingMore(true);
+  try {
+    const res = await api.listBooks({
+      ...buildListParams(),
+      limit: LIBRARY_PAGE_SIZE,
+      offset,
+    });
+    if (seq !== fetchSeq) return;
+    const incoming = Array.isArray(res.items) ? res.items : [];
+    const existing = items();
+    const seen = new Set(existing.map((item) => item.bookKey));
+    const nextItems = existing.slice();
+    for (const item of incoming) {
+      if (!seen.has(item.bookKey)) {
+        seen.add(item.bookKey);
+        nextItems.push(item);
+      }
+    }
+    const totalVal =
+      typeof res.total === "number" && Number.isFinite(res.total)
+        ? res.total
+        : nextItems.length;
+    setItems(nextItems);
+    setTotal(totalVal);
+    if (Array.isArray(res.folders)) setFolders(res.folders);
+    setHasMore(
+      incoming.length === 0
+        ? false
+        : typeof res.hasMore === "boolean"
+        ? res.hasMore
+        : nextItems.length < totalVal,
+    );
+    setError(null);
+  } catch (err) {
+    if (seq !== fetchSeq) return;
+    setError(errorMessage(err));
+  } finally {
+    loadingMoreInFlight = false;
+    setLoadingMore(false);
   }
 }
 
@@ -237,14 +302,14 @@ function scheduleThrottledRefresh(): void {
       clearTimeout(throttleTimer);
       throttleTimer = null;
     }
-    void fetchBooks();
+    void fetchBooks({ preserveLoadedCount: true, silent: true });
     return;
   }
   if (throttleTimer === null) {
     throttleTimer = setTimeout(() => {
       throttleTimer = null;
       lastSyncRefreshAt = Date.now();
-      void fetchBooks();
+      void fetchBooks({ preserveLoadedCount: true, silent: true });
     }, SYNC_REFRESH_THROTTLE_MS - elapsed);
   }
 }
@@ -258,6 +323,8 @@ const libraryStore = {
   total,
   folders,
   loading,
+  loadingMore,
+  hasMore,
   error,
   query,
   kind,
@@ -273,6 +340,7 @@ const libraryStore = {
   setViewMode,
   toggleViewMode,
   fetchBooks,
+  loadMore,
   refresh,
   refreshFolders,
   createFolder,

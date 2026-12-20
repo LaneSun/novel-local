@@ -15,8 +15,9 @@ import {
   TriangleAlert,
   X,
 } from "lucide-solid";
-import { For, Show, createSignal, onMount } from "solid-js";
+import { For, Index, Show, createSignal, onMount } from "solid-js";
 import type {
+  SyncActiveBookProgressDto,
   SyncJobSummaryDto,
   SyncLaneSnapshotDto,
   SyncLogEntryDto,
@@ -202,6 +203,27 @@ function SyncLaneCard(props: {
   const activeJob = () => props.snapshot.activeJob ?? null;
   const queue = () => props.snapshot.queue ?? [];
 
+  const activeBooks = (): SyncActiveBookProgressDto[] => {
+    const job = activeJob();
+    if (!job) return [];
+    if (Array.isArray(job.activeBooks)) {
+      return job.activeBooks;
+    }
+    const title = typeof job.currentBookTitle === "string"
+      ? job.currentBookTitle.trim()
+      : "";
+    if (!title) return [];
+    return [{
+      bookKey: job.currentBookKey ?? "",
+      title,
+      stage: (job.currentBookStage ??
+        "metadata") as SyncActiveBookProgressDto["stage"],
+      completedUnits: job.currentUnitDone,
+      totalUnits: job.currentUnitTotal,
+      startedAt: job.startedAt,
+    }];
+  };
+
   async function runAction(
     action: "pause" | "resume" | "cancel",
   ): Promise<void> {
@@ -225,7 +247,7 @@ function SyncLaneCard(props: {
   }
 
   return (
-    <div class="flex flex-col gap-3 bg-[var(--bg-surface)] p-4">
+    <div class="flex min-w-0 flex-col gap-3 bg-[var(--bg-surface)] p-4">
       <div class="flex flex-wrap items-center justify-between gap-2">
         <div class="flex flex-wrap items-center gap-2">
           <Show
@@ -280,59 +302,78 @@ function SyncLaneCard(props: {
               <span>{MODE_LABELS[job().mode] ?? job().mode}</span>
             </div>
 
-            <div class="flex flex-wrap items-baseline justify-between gap-2 text-[12px]">
-              <span class="min-w-0 text-[var(--ink-primary)]">
-                <Show
-                  when={job().currentBookTitle}
-                  fallback={
-                    <span class="text-[var(--ink-muted)]">
-                      等待处理书籍…
-                    </span>
-                  }
-                >
-                  <Show
-                    when={job().currentBookKey}
-                    fallback={<span>{job().currentBookTitle}</span>}
-                  >
-                    {(key) => (
-                      <A
-                        href={`/books/${encodeURIComponent(key())}`}
-                        class="underline-offset-4 transition-colors hover:underline"
-                      >
-                        {job().currentBookTitle}
-                      </A>
-                    )}
-                  </Show>
-                </Show>
-              </span>
-              <span class="shrink-0 text-[11px] text-[var(--ink-muted)]">
-                阶段：{stageLabel(job().currentBookStage)}
-              </span>
-            </div>
-
-            <div class="flex flex-col gap-1.5">
-              <div
-                class="h-[2px] w-full overflow-hidden bg-[var(--border-hairline)]"
-                aria-hidden="true"
-              >
-                <div
-                  class="h-full bg-[var(--ink-primary)] transition-[width] duration-300"
-                  style={{
-                    width: `${
-                      progressPct(
-                        job().currentUnitDone,
-                        job().currentUnitTotal,
-                      )
-                    }%`,
-                  }}
-                />
-              </div>
-              <div class="flex items-center justify-between text-[11px] tabular-nums text-[var(--ink-muted)]">
-                <span>当前书籍单元</span>
-                <span>
-                  {job().currentUnitDone} / {job().currentUnitTotal}
+            <div class="flex flex-col gap-2.5">
+              <Show when={activeBooks().length === 0}>
+                <span class="text-[12px] text-[var(--ink-muted)]">
+                  等待处理书籍…
                 </span>
-              </div>
+              </Show>
+              <Show when={activeBooks().length > 1}>
+                <div class="text-[11px] text-[var(--ink-muted)]">
+                  并行处理中（{activeBooks().length} 本）
+                </div>
+              </Show>
+              <Show when={activeBooks().length > 0}>
+                <div class="flex flex-col gap-2">
+                  <Index each={activeBooks()}>
+                    {(book) => (
+                      <div class="border-b border-[var(--border-hairline)] pb-2 last:border-b-0 last:pb-0">
+                        <div class="flex min-w-0 items-center justify-between gap-2 text-[12px]">
+                          <Show
+                            when={book().bookKey}
+                            fallback={
+                              <span
+                                class="block min-w-0 flex-1 truncate text-[var(--ink-primary)]"
+                                title={book().title}
+                              >
+                                {book().title}
+                              </span>
+                            }
+                          >
+                            {(key) => (
+                              <A
+                                href={`/books/${encodeURIComponent(key())}`}
+                                class="block min-w-0 flex-1 truncate text-[var(--ink-primary)] underline-offset-4 transition-colors hover:underline"
+                                title={book().title}
+                              >
+                                {book().title}
+                              </A>
+                            )}
+                          </Show>
+                          <span class="flex shrink-0 items-center gap-2 whitespace-nowrap tabular-nums text-[11px] text-[var(--ink-muted)]">
+                            <span>{stageLabel(book().stage)}</span>
+                            <Show when={book().totalUnits > 0}>
+                              <span>
+                                {book().completedUnits} / {book().totalUnits}
+                              </span>
+                            </Show>
+                          </span>
+                        </div>
+                        <div
+                          class="mt-1.5 h-[2px] w-full overflow-hidden bg-[var(--border-hairline)]"
+                          aria-hidden="true"
+                        >
+                          <div
+                            class="h-full bg-[var(--ink-primary)] transition-[width] duration-200"
+                            style={{
+                              width: `${
+                                book().totalUnits > 0
+                                  ? progressPct(
+                                    book().completedUnits,
+                                    book().totalUnits,
+                                  )
+                                  : book().stage === "metadata"
+                                  ? 15
+                                  : 0
+                              }%`,
+                            }}
+                          />
+                        </div>
+                      </div>
+                    )}
+                  </Index>
+                </div>
+              </Show>
             </div>
 
             <div class="flex flex-col gap-1.5">

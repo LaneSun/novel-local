@@ -247,3 +247,86 @@ export function lookupTickAtFraction(
   }
   return found ?? rawTicks[0] ?? null;
 }
+
+export interface PrecisionWindow {
+  start: number;
+  end: number;
+  span: number;
+  zoom: number;
+}
+
+export function computePrecisionWindow(
+  centerFraction: number,
+  rawTicks: readonly EditorialRangeTick[],
+  zoomOverride?: number,
+): PrecisionWindow {
+  let zoom: number;
+  if (
+    typeof zoomOverride === "number" && Number.isFinite(zoomOverride) &&
+    zoomOverride > 1
+  ) {
+    zoom = Math.min(40, Math.max(2, zoomOverride));
+  } else if (Array.isArray(rawTicks) && rawTicks.length > 0) {
+    const adaptive = Math.min(25, Math.max(4, rawTicks.length / 12));
+    zoom = Math.round(adaptive * 10) / 10;
+  } else {
+    zoom = 8;
+  }
+  const span = Math.min(0.5, Math.max(0.025, 1 / zoom));
+  if (span >= 1) {
+    return { start: 0, end: 1, span: 1, zoom };
+  }
+  const center = clamp01(centerFraction);
+  let start = center - span / 2;
+  if (start < 0) start = 0;
+  if (start + span > 1) start = 1 - span;
+  start = Math.max(0, Math.min(1 - span, start));
+  const end = Math.min(1, start + span);
+  return { start, end, span, zoom };
+}
+
+export interface WindowedRangeTick extends EditorialRangeTick {
+  windowFraction: number;
+}
+
+export function filterTicksInWindow(
+  rawTicks: readonly EditorialRangeTick[],
+  window: Pick<PrecisionWindow, "start" | "end">,
+): WindowedRangeTick[] {
+  if (!Array.isArray(rawTicks) || rawTicks.length === 0) return [];
+  const start = Number.isFinite(window.start) ? window.start : 0;
+  const end = Number.isFinite(window.end) ? window.end : 1;
+  const span = Math.max(1e-6, end - start);
+  const out: WindowedRangeTick[] = [];
+  for (const tick of rawTicks) {
+    const fraction = Number.isFinite(tick.fraction) ? tick.fraction : 0;
+    if (fraction >= start - 1e-6 && fraction <= end + 1e-6) {
+      out.push({
+        ...tick,
+        windowFraction: clamp01((fraction - start) / span),
+      });
+    }
+  }
+  return out;
+}
+
+export function stepTickIndex(
+  rawTicks: readonly EditorialRangeTick[],
+  currentFraction: number,
+  delta: -1 | 1,
+): EditorialRangeTick | null {
+  if (!Array.isArray(rawTicks) || rawTicks.length === 0) return null;
+  const target = clamp01(currentFraction) + 1e-6;
+  let activeIndex = 0;
+  for (let i = 0; i < rawTicks.length; i++) {
+    const fraction = Number.isFinite(rawTicks[i].fraction)
+      ? rawTicks[i].fraction
+      : 0;
+    if (fraction <= target) activeIndex = i;
+  }
+  const nextIndex = Math.max(
+    0,
+    Math.min(rawTicks.length - 1, activeIndex + delta),
+  );
+  return rawTicks[nextIndex] ?? null;
+}

@@ -3,7 +3,9 @@
 import type {
   AuthStatusDto,
   RebuildStateSnapshotDto,
+  SyncActiveBookProgressDto,
   SyncAutoRetryItemDto,
+  SyncBookStage,
   SyncJobSummaryDto,
   SyncLaneSnapshotDto,
   SyncLogEntryDto,
@@ -66,9 +68,11 @@ export type ServerSseEvent =
       title: string;
       booksChecked: number;
       booksTotal: number;
-      stage: "metadata" | "chapters" | "downloading_gpt" | "downloading_sakura" | "merging_volume";
+      stage: SyncBookStage;
       completedUnits: number;
       totalUnits: number;
+      /** Authoritative snapshot of all currently active books in this lane. */
+      activeBooks?: SyncActiveBookProgressDto[];
     }
   | {
       type: "sync.book_updated";

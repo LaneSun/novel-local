@@ -24,8 +24,11 @@ import {
 import {
   computeEpubRangeTicks,
   computeManifestRangeTicks,
+  computePrecisionWindow,
   decimateRangeTicks,
+  filterTicksInWindow,
   lookupTickAtFraction,
+  stepTickIndex,
 } from "../web/src/reader/range_ticks.ts";
 import {
   BUILTIN_FONT_STACKS,
@@ -1355,6 +1358,86 @@ Deno.test("range_ticks: Foliate manifest fractions, decimation at 1500 chapters,
   assert(cutVolumes.length <= 10, "volume ticks decimated when dense");
   assertEquals(cutVolumes[0].fraction, 0);
   assertEquals(cutVolumes[cutVolumes.length - 1].fraction, 0.99);
+});
+
+Deno.test("range_ticks: precision window, window filtering, and tick stepping", () => {
+  const denseTicks = Array.from({ length: 120 }, (_, i) => ({
+    fraction: i / 119,
+    kind: "chapter" as const,
+    label: `c${i}`,
+  }));
+  const adaptive = computePrecisionWindow(0.5, denseTicks);
+  assertEquals(adaptive.zoom, 10, "adaptive zoom = 120 / 12");
+  assert(Math.abs(adaptive.span - 0.1) < 1e-12, "span = 1 / zoom");
+  assert(Math.abs(adaptive.start - 0.45) < 1e-12, "centered start");
+  assert(Math.abs(adaptive.end - 0.55) < 1e-12, "centered end");
+  assert(
+    Math.abs(adaptive.end - adaptive.start - adaptive.span) < 1e-12,
+    "end - start === span",
+  );
+
+  const startEdge = computePrecisionWindow(0, denseTicks, 10);
+  assert(startEdge.start >= 0 && Math.abs(startEdge.start) < 1e-12, "start clamped at 0");
+  assert(Math.abs(startEdge.end - 0.1) < 1e-12, "edge window spans from 0");
+  const endEdge = computePrecisionWindow(1, denseTicks, 10);
+  assert(endEdge.end <= 1 && Math.abs(endEdge.end - 1) < 1e-12, "end clamped at 1");
+  assert(Math.abs(endEdge.start - 0.9) < 1e-12, "edge window ends at 1");
+
+  assertEquals(computePrecisionWindow(0.5, []).zoom, 8, "empty ticks fallback zoom");
+  assertEquals(
+    computePrecisionWindow(0.5, denseTicks, 100).zoom,
+    40,
+    "zoom override clamped high",
+  );
+  assertEquals(
+    computePrecisionWindow(0.5, denseTicks, 1.5).zoom,
+    2,
+    "zoom override clamped low",
+  );
+  assertEquals(
+    computePrecisionWindow(0.5, denseTicks, 1).zoom,
+    10,
+    "invalid zoom override falls back to adaptive",
+  );
+  const small = computePrecisionWindow(0.5, denseTicks.slice(0, 12));
+  assertEquals(small.zoom, 4, "adaptive zoom lower clamp");
+  const huge = computePrecisionWindow(
+    0.5,
+    Array.from({ length: 1000 }, () => ({ fraction: 0.5, kind: "chapter" as const })),
+  );
+  assertEquals(huge.zoom, 25, "adaptive zoom upper clamp");
+
+  const raw = [
+    { fraction: 0, kind: "volume" as const, label: "v0" },
+    { fraction: 0.25, kind: "chapter" as const, label: "c1" },
+    { fraction: 0.5, kind: "chapter" as const, label: "c2" },
+    { fraction: 0.75, kind: "chapter" as const, label: "c3" },
+    { fraction: 1, kind: "chapter" as const, label: "c4" },
+  ];
+  const windowed = filterTicksInWindow(raw, { start: 0.2, end: 0.6 });
+  assertEquals(windowed.length, 2, "only ticks inside window");
+  assert(Math.abs(windowed[0].windowFraction - 0.125) < 1e-12, "first window fraction");
+  assert(Math.abs(windowed[1].windowFraction - 0.75) < 1e-12, "second window fraction");
+  assertEquals(windowed[1].label, "c2", "tick payload preserved");
+  const boundary = filterTicksInWindow(raw, { start: 0.25, end: 0.75 });
+  assertEquals(boundary.map((t) => t.label), ["c1", "c2", "c3"]);
+  assert(Math.abs(boundary[0].windowFraction) < 1e-12, "start boundary maps to 0");
+  assert(Math.abs(boundary[2].windowFraction - 1) < 1e-12, "end boundary maps to 1");
+
+  assertEquals(stepTickIndex([], 0.5, 1), null, "empty ticks returns null");
+  const atZero = stepTickIndex(raw, 0, -1);
+  assertEquals(atZero?.fraction, 0, "prev clamps at first tick");
+  assertEquals(stepTickIndex(raw, 0, 1)?.fraction, 0.25, "next advances one tick");
+  assertEquals(stepTickIndex(raw, 0.45, 1)?.fraction, 0.5, "next from between ticks");
+  assertEquals(stepTickIndex(raw, 0.45, -1)?.fraction, 0, "prev from between ticks");
+  assertEquals(stepTickIndex(raw, 0.3, 1)?.fraction, 0.5, "next after tick 0.25");
+  assertEquals(stepTickIndex(raw, 0.3, -1)?.fraction, 0, "prev after tick 0.25");
+  assertEquals(stepTickIndex(raw, 0.5, 1)?.fraction, 0.75, "next from exact tick");
+  assertEquals(stepTickIndex(raw, 0.5, -1)?.fraction, 0.25, "prev from exact tick");
+  assertEquals(stepTickIndex(raw, 0.6, 1)?.fraction, 0.75, "next between ticks");
+  assertEquals(stepTickIndex(raw, 1, 1)?.fraction, 1, "next clamps at last tick");
+  assertEquals(stepTickIndex(raw, 2, 1)?.fraction, 1, "next clamps beyond end");
+  assertEquals(stepTickIndex(raw, 0.75, 1)?.fraction, 1, "next reaches end tick");
 });
 
 // Keep type imports used in strict Deno type-checking of this test file.

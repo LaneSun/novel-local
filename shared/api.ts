@@ -77,6 +77,9 @@ export interface LibraryListResponse {
   items: BookSummaryDto[];
   total: number;
   folders: (FolderDefinition & { count: number })[];
+  offset?: number;
+  limit?: number;
+  hasMore?: boolean;
 }
 
 export interface WebTocEntryDto {
@@ -358,6 +361,22 @@ export interface SyncAutoRetryItemDto {
   failedAt: string;
 }
 
+export type SyncBookStage =
+  | "metadata"
+  | "chapters"
+  | "downloading_gpt"
+  | "downloading_sakura"
+  | "merging_volume";
+
+export interface SyncActiveBookProgressDto {
+  bookKey: string;
+  title: string;
+  stage: SyncBookStage;
+  completedUnits: number;
+  totalUnits: number;
+  startedAt: string;
+}
+
 export interface SyncJobSummaryDto {
   jobId: string;
   lane: SyncLane;
@@ -386,6 +405,8 @@ export interface SyncJobSummaryDto {
   currentBookStage: string | null;
   currentUnitDone: number;
   currentUnitTotal: number;
+  /** All books currently syncing in parallel within this lane (stably ordered). */
+  activeBooks?: SyncActiveBookProgressDto[];
   errorMessage: string | null;
 }
 

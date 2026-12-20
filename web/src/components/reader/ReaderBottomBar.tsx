@@ -9,7 +9,7 @@ import {
   ChevronRight,
   Undo2,
 } from "lucide-solid";
-import { Show, createSignal } from "solid-js";
+import { Show, createEffect, createSignal } from "solid-js";
 import {
   lookupTickAtFraction,
   type EditorialRangeTick,
@@ -57,6 +57,10 @@ export function ReaderBottomBar(props: ReaderBottomBarProps) {
   // Non-null only while the user is actively dragging the scrubber.
   const [scrubValue, setScrubValue] = createSignal<number | null>(null);
 
+  createEffect(() => {
+    if (!props.visible) setScrubValue(null);
+  });
+
   const displayFraction = () => {
     const scrubbing = scrubValue();
     return scrubbing !== null ? clamp01(scrubbing) : clamp01(props.fraction);
@@ -64,7 +68,7 @@ export function ReaderBottomBar(props: ReaderBottomBarProps) {
 
   const displayPercent = () => Math.round(displayFraction() * 100);
 
-  const rangeValue = () => Math.round(displayFraction() * 1000);
+  const rangeValue = () => Math.round(displayFraction() * 10000);
 
   const sectionCounter = () => {
     if (!Number.isFinite(props.sectionCount) || props.sectionCount <= 0) {
@@ -166,20 +170,24 @@ export function ReaderBottomBar(props: ReaderBottomBarProps) {
           </button>
           <EditorialRange
             min={0}
-            max={1000}
+            max={10000}
             step={1}
             value={rangeValue()}
             ticks={props.ticks}
+            precisionTicks={props.rawTicks ?? props.ticks}
+            precisionEnabled={Boolean((props.ticks?.length ?? 0) > 0)}
+            popoverOffsetPx={44}
+            visible={props.visible}
             ariaLabel="阅读进度"
             ariaValueText={`${displayPercent()}%`}
             onInput={(raw) => {
               if (!Number.isFinite(raw)) return;
-              setScrubValue(clamp01(raw / 1000));
+              setScrubValue(clamp01(raw / 10000));
             }}
             onChange={(raw) => {
               setScrubValue(null);
               if (!Number.isFinite(raw)) return;
-              props.onScrubFraction(clamp01(raw / 1000));
+              props.onScrubFraction(clamp01(raw / 10000));
             }}
             onBlur={() => setScrubValue(null)}
             class="min-w-0 flex-1"

@@ -766,12 +766,24 @@ export function createAppHandler(
         sortRaw === "added" || sortRaw === "title"
         ? sortRaw
         : undefined;
+    const limitRaw = url.searchParams.get("limit");
+    const limitNum = limitRaw !== null ? Number(limitRaw) : NaN;
+    const limit = Number.isFinite(limitNum) && limitNum > 0
+      ? Math.min(200, Math.max(1, Math.trunc(limitNum)))
+      : undefined;
+    const offsetRaw = url.searchParams.get("offset");
+    const offsetNum = offsetRaw !== null ? Number(offsetRaw) : NaN;
+    const offset = Number.isFinite(offsetNum) && offsetNum >= 0
+      ? Math.max(0, Math.trunc(offsetNum))
+      : undefined;
     const result: LibraryListResponse = deps.libraryDb.listBooks({
       query: q.length > 0 ? q : undefined,
       kind,
       folderId,
       translation,
       sort,
+      limit,
+      offset,
     });
     return jsonResponse(result);
   };

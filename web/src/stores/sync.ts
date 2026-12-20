@@ -6,6 +6,7 @@ import { createSignal } from "solid-js";
 import type {
   AuthStatusDto,
   RebuildStateSnapshotDto,
+  SyncActiveBookProgressDto,
   SyncJobSummaryDto,
   SyncLogEntryDto,
   SyncRetryDismissRequest,
@@ -276,19 +277,59 @@ function handleServerEvent(event: ServerSseEvent): void {
     case "sync.book_progress": {
       setSync((prev) => {
         const base = normalizeSyncSnapshot(prev);
+        const mergeActiveBooks = (
+          job: SyncJobSummaryDto,
+        ): SyncActiveBookProgressDto[] => {
+          if (Array.isArray(event.activeBooks)) return event.activeBooks;
+          const existing = Array.isArray(job.activeBooks)
+            ? job.activeBooks.slice()
+            : [];
+          const previous = existing.find((book) =>
+            book.bookKey === event.bookKey
+          );
+          const entry: SyncActiveBookProgressDto = {
+            bookKey: event.bookKey,
+            title: event.title,
+            stage: event.stage,
+            completedUnits: event.completedUnits,
+            totalUnits: event.totalUnits,
+            startedAt: previous?.startedAt ?? event.ts,
+          };
+          const index = existing.findIndex((book) =>
+            book.bookKey === event.bookKey
+          );
+          if (index >= 0) existing[index] = entry;
+          else existing.push(entry);
+          return existing;
+        };
         const updateJob = (
           job: SyncJobSummaryDto | null,
         ): SyncJobSummaryDto | null => {
           if (!job || job.jobId !== event.jobId) return job;
+          const nextActiveBooks = mergeActiveBooks(job);
+          const primary = Array.isArray(event.activeBooks)
+            ? (nextActiveBooks[0] ?? null)
+            : null;
           return {
             ...job,
             booksChecked: event.booksChecked,
             booksTotal: event.booksTotal,
-            currentBookKey: event.bookKey,
-            currentBookTitle: event.title,
-            currentBookStage: event.stage,
-            currentUnitDone: event.completedUnits,
-            currentUnitTotal: event.totalUnits,
+            currentBookKey: Array.isArray(event.activeBooks)
+              ? (primary?.bookKey ?? null)
+              : event.bookKey,
+            currentBookTitle: Array.isArray(event.activeBooks)
+              ? (primary?.title ?? null)
+              : event.title,
+            currentBookStage: Array.isArray(event.activeBooks)
+              ? (primary?.stage ?? null)
+              : event.stage,
+            currentUnitDone: Array.isArray(event.activeBooks)
+              ? (primary?.completedUnits ?? 0)
+              : event.completedUnits,
+            currentUnitTotal: Array.isArray(event.activeBooks)
+              ? (primary?.totalUnits ?? 0)
+              : event.totalUnits,
+            activeBooks: nextActiveBooks,
           };
         };
         const nextWebActive = updateJob(base.lanes.web.activeJob);

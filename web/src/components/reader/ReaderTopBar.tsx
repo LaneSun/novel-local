@@ -6,6 +6,8 @@ import {
   ArrowLeft,
   Languages,
   List,
+  Maximize2,
+  Minimize2,
   Search,
   SlidersHorizontal,
 } from "lucide-solid";
@@ -20,10 +22,12 @@ export interface ReaderTopBarProps {
   subtitle?: string | null;
   isMultiLang: boolean;
   translationPreset: TranslationPresetId;
+  isFullscreen?: boolean;
   onCycleTranslation: () => void;
   onOpenToc: () => void;
   onOpenSearch: () => void;
   onOpenSettings: () => void;
+  onToggleFullscreen?: () => void;
 }
 
 function presetLabel(preset: TranslationPresetId): string {
@@ -52,7 +56,7 @@ export function ReaderTopBar(props: ReaderTopBarProps) {
 
   return (
     <header
-      class={`fixed left-0 top-0 z-40 h-[52px] border-b border-[var(--border-hairline)] bg-[var(--bg-canvas)] transition-[transform,right] duration-150 ${
+      class={`fixed left-0 top-0 z-40 min-h-[52px] border-b border-[var(--border-hairline)] bg-[var(--bg-canvas)] pt-[env(safe-area-inset-top)] transition-[transform,right] duration-150 ${
         props.insetRight ? "right-0 md:right-[360px]" : "right-0"
       } ${
         props.visible
@@ -153,6 +157,38 @@ export function ReaderTopBar(props: ReaderTopBarProps) {
             />
             <span class="hidden sm:inline">设置</span>
           </button>
+          <Show when={props.onToggleFullscreen}>
+            <button
+              type="button"
+              onClick={() => props.onToggleFullscreen?.()}
+              class={actionClass}
+              aria-label={props.isFullscreen ? "退出全屏阅读" : "全屏阅读"}
+              aria-pressed={Boolean(props.isFullscreen)}
+              title={props.isFullscreen ? "退出全屏阅读" : "全屏阅读"}
+            >
+              <Show
+                when={props.isFullscreen}
+                fallback={
+                  <Maximize2
+                    size={14}
+                    strokeWidth={1.5}
+                    class="shrink-0"
+                    aria-hidden="true"
+                  />
+                }
+              >
+                <Minimize2
+                  size={14}
+                  strokeWidth={1.5}
+                  class="shrink-0"
+                  aria-hidden="true"
+                />
+              </Show>
+              <span class="hidden sm:inline">
+                {props.isFullscreen ? "退出全屏" : "全屏"}
+              </span>
+            </button>
+          </Show>
         </div>
       </div>
     </header>

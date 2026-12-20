@@ -327,6 +327,25 @@
   opacity: 0.45;
 }
 
+/* Ticked mode: pointer interaction is handled by the custom bar surface while
+ * the native input remains keyboard-focusable and arrow-key operable. */
+.editorial-range-ticked {
+  touch-action: none;
+}
+
+.editorial-range-input-ticked {
+  pointer-events: none;
+}
+
+.editorial-range-input-ticked:focus-visible + .editorial-range-visual .editorial-range-ticked-thumb {
+  outline: 1px solid var(--ink-primary);
+  outline-offset: 2px;
+}
+
+.editorial-range-input-ticked:disabled + .editorial-range-visual {
+  opacity: 0.45;
+}
+
 /* ---------------------------------------------------------------------------
  * AdaptiveSheet motion + mobile width guard
  * ------------------------------------------------------------------------- */

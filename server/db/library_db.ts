@@ -69,6 +69,8 @@ export interface ListBooksOptions {
   folderId?: string;
   translation?: "all" | "sakura" | "gpt" | "any_zh" | "untranslated";
   sort?: "last_read" | "updated" | "added" | "title";
+  limit?: number;
+  offset?: number;
 }
 
 type SqlValue = string | number | null;
@@ -1269,6 +1271,35 @@ export class LibraryDb {
     return map;
   }
 
+  private getFolderAssignmentsForBooks(
+    bookKeys: string[],
+  ): Map<string, { ids: string[]; titles: string[] }> {
+    const map = new Map<string, { ids: string[]; titles: string[] }>();
+    if (bookKeys.length === 0) return map;
+    const placeholders = bookKeys.map(() => "?").join(", ");
+    const rows = this.db
+      .prepare(
+        `SELECT bf.book_key AS book_key, bf.folder_id AS folder_id, f.title AS title
+         FROM book_folders bf
+         JOIN folders f ON f.folder_id = bf.folder_id
+         WHERE bf.book_key IN (${placeholders})
+         ORDER BY f.sort_order ASC, f.title ASC`,
+      )
+      .all(...bookKeys) as Array<Record<string, unknown>>;
+    for (const row of rows) {
+      const bookKey = String(row.book_key ?? "");
+      if (!bookKey) continue;
+      let entry = map.get(bookKey);
+      if (!entry) {
+        entry = { ids: [], titles: [] };
+        map.set(bookKey, entry);
+      }
+      entry.ids.push(String(row.folder_id ?? ""));
+      entry.titles.push(String(row.title ?? ""));
+    }
+    return map;
+  }
+
   private getFolderAssignmentsForBook(
     bookKey: string,
   ): { ids: string[]; titles: string[] } {
@@ -1371,6 +1402,73 @@ export class LibraryDb {
         orderBy =
           "CASE WHEN books.last_read_at IS NULL THEN 1 ELSE 0 END ASC, books.last_read_at DESC, books.added_at DESC, books.book_key ASC";
         break;
+    }
+
+    const paginate = typeof opts.limit === "number" &&
+      Number.isFinite(opts.limit) && opts.limit > 0;
+    if (paginate) {
+      const limit = Math.min(200, Math.max(1, Math.trunc(opts.limit!)));
+      const offset = opts.offset !== undefined && Number.isFinite(opts.offset)
+        ? Math.max(0, Math.trunc(opts.offset))
+        : 0;
+      const runPaginated = (
+        useFts: boolean,
+      ): {
+        rows: Array<Record<string, unknown>>;
+        total: number;
+      } => {
+        const { where, params } = buildWhere(useFts);
+        const whereSql = where.length > 0 ? `WHERE ${where.join(" AND ")}` : "";
+        const countRow = this.db
+          .prepare(`SELECT COUNT(*) AS count FROM books ${whereSql}`)
+          .get(...params) as Record<string, unknown> | undefined;
+        const total = Number(countRow?.count ?? 0);
+        const rows = this.db
+          .prepare(
+            `SELECT books.* FROM books ${whereSql} ORDER BY ${orderBy} LIMIT ? OFFSET ?`,
+          )
+          .all(...params, limit, offset) as Array<Record<string, unknown>>;
+        return { rows, total };
+      };
+
+      let pageRows: Array<Record<string, unknown>>;
+      let total: number;
+      if (query.length >= 3) {
+        try {
+          const page = runPaginated(true);
+          pageRows = page.rows;
+          total = page.total;
+        } catch {
+          // Never allow FTS syntax edge cases to break the library listing.
+          const page = runPaginated(false);
+          pageRows = page.rows;
+          total = page.total;
+        }
+      } else {
+        const page = runPaginated(false);
+        pageRows = page.rows;
+        total = page.total;
+      }
+
+      const keys = pageRows.map((row) => String(row.book_key ?? ""));
+      const assignments = this.getFolderAssignmentsForBooks(keys);
+      const items = pageRows.map((row) => {
+        const key = String(row.book_key ?? "");
+        const assignment = assignments.get(key);
+        return this.parseBookSummaryRow(
+          row,
+          assignment?.ids ?? [],
+          assignment?.titles ?? [],
+        );
+      });
+      return {
+        items,
+        total,
+        folders: this.listFoldersWithCounts(),
+        offset,
+        limit,
+        hasMore: offset + items.length < total,
+      };
     }
 
     const runQuery = (useFts: boolean): Array<Record<string, unknown>> => {

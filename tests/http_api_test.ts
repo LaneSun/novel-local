@@ -1090,6 +1090,93 @@ Deno.test("HTTP API: books list/detail/patch/delete, encoded keys, JSON 404", as
   });
 });
 
+Deno.test("HTTP API: GET /api/books supports limit/offset pagination", async () => {
+  await withEnv(async (env) => {
+    const now = "2026-02-01T00:00:00.000Z";
+    for (let i = 1; i <= 4; i++) {
+      const novelId = `page-${i}`;
+      const bookKey = `web:syosetu:${novelId}`;
+      const meta: WebNovelDiskMeta = {
+        schemaVersion: 1,
+        bookKey,
+        providerId: "syosetu",
+        novelId,
+        wenkuId: null,
+        titleJp: `ページ${i}`,
+        titleZh: `分页书${i}`,
+        authors: [{ name: "テスト著者", link: null }],
+        type: "連載中",
+        attentions: [],
+        keywords: [],
+        introductionJp: "",
+        introductionZh: "",
+        glossary: {},
+        toc: [],
+        chapterSeqMap: {},
+        nextChapterSeq: 0,
+        localFolders: [],
+        foldersHydratedAt: null,
+        autoSyncEnabled: true,
+        syncComplete: true,
+        syncWatermark: {
+          total: 0,
+          jp: 0,
+          gpt: 0,
+          sakura: 0,
+          remoteUpdateAt: null,
+        },
+        addedAt: `2026-02-0${i + 1}T00:00:00.000Z`,
+        syncedAt: now,
+        updatedAt: now,
+      };
+      env.deps.libraryDb.upsertWebBookMeta(meta, `rev-page-${i}`);
+    }
+
+    const allRes = await env.handler(
+      new Request("http://localhost/api/books?sort=added"),
+    );
+    assert.equal(allRes.status, 200);
+    const all = await allRes.json() as LibraryListResponse;
+    assert.equal(all.total, 5);
+    assert.equal(all.items.length, 5);
+    assert.equal(all.offset, undefined);
+    assert.equal(all.limit, undefined);
+    assert.equal(all.hasMore, undefined);
+
+    const expected = [
+      { offset: 0, count: 2, hasMore: true },
+      { offset: 2, count: 2, hasMore: true },
+      { offset: 4, count: 1, hasMore: false },
+    ];
+    for (const { offset, count, hasMore } of expected) {
+      const res = await env.handler(
+        new Request(
+          `http://localhost/api/books?sort=added&limit=2&offset=${offset}`,
+        ),
+      );
+      assert.equal(res.status, 200);
+      const page = await res.json() as LibraryListResponse;
+      assert.equal(page.total, 5);
+      assert.equal(page.offset, offset);
+      assert.equal(page.limit, 2);
+      assert.equal(page.hasMore, hasMore);
+      assert.equal(page.items.length, count);
+      assert.deepEqual(
+        page.items.map((item) => item.bookKey),
+        all.items.slice(offset, offset + count).map((item) => item.bookKey),
+      );
+    }
+
+    const unlimitedRes = await env.handler(
+      new Request("http://localhost/api/books?sort=added"),
+    );
+    assert.equal(unlimitedRes.status, 200);
+    const unlimited = await unlimitedRes.json() as LibraryListResponse;
+    assert.equal(unlimited.items.length, 5);
+    assert.equal(unlimited.total, 5);
+  });
+});
+
 // ---------------------------------------------------------------------------
 // 2. Manifest & chapter self-healing
 // ---------------------------------------------------------------------------
