@@ -153,8 +153,6 @@ export function SettingsSheet(props: SettingsSheetProps) {
     fonts,
     updatePrefs,
     updateTranslation,
-    deviceFontSizeOverride,
-    setDeviceFontSizeOverride,
   } = prefsStore;
 
   const [tab, setTab] = createSignal<SettingsTab>(
@@ -199,11 +197,7 @@ export function SettingsSheet(props: SettingsSheetProps) {
 
   function setFontSize(next: number): void {
     const clamped = Math.min(28, Math.max(14, Math.round(next)));
-    if (deviceFontSizeOverride() !== null) {
-      setDeviceFontSizeOverride(clamped);
-    } else {
-      updatePrefs({ fontSize: clamped });
-    }
+    updatePrefs({ fontSize: clamped });
   }
 
   function toggleLayer(lang: LangKey, checked: boolean): void {
@@ -591,17 +585,6 @@ export function SettingsSheet(props: SettingsSheetProps) {
               onInput={(value) => setFontSize(value)}
               class="mt-2"
             />
-            <div class="mt-2">
-              <ToggleRow
-                label="本设备独立字号"
-                note="仅保存在当前设备，不随共享偏好同步"
-                checked={deviceFontSizeOverride() !== null}
-                onChange={(checked) => {
-                  if (checked) setDeviceFontSizeOverride(prefs().fontSize);
-                  else setDeviceFontSizeOverride(null);
-                }}
-              />
-            </div>
           </SheetSection>
 
           <SheetSection label="行距与段落">

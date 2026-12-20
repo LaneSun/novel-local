@@ -39,6 +39,17 @@ import {
   attachEpubSanitizer,
   sanitizeEpubMarkup,
 } from "../web/src/reader/epub_loader.ts";
+import {
+  DEVICE_FONT_SIZE_STORAGE_KEY,
+  migrateLegacyDeviceFontSize,
+  PREFS_STORAGE_KEY,
+  readLocalPrefs,
+  readLocalUiSettings,
+  sanitizeUiSettings,
+  UI_STORAGE_KEY,
+  writeLocalPrefs,
+  writeLocalUiSettings,
+} from "../web/src/lib/prefs_sync.ts";
 
 // ---------------------------------------------------------------------------
 // Assertion helpers
@@ -1438,6 +1449,148 @@ Deno.test("range_ticks: precision window, window filtering, and tick stepping", 
   assertEquals(stepTickIndex(raw, 1, 1)?.fraction, 1, "next clamps at last tick");
   assertEquals(stepTickIndex(raw, 2, 1)?.fraction, 1, "next clamps beyond end");
   assertEquals(stepTickIndex(raw, 0.75, 1)?.fraction, 1, "next reaches end tick");
+});
+
+// ---------------------------------------------------------------------------
+// 8. Client-only local UI settings & legacy font-size migration
+// ---------------------------------------------------------------------------
+
+function makeMemoryStorage(): Storage {
+  const map = new Map<string, string>();
+  return {
+    get length() {
+      return map.size;
+    },
+    clear() {
+      map.clear();
+    },
+    getItem(key: string) {
+      return map.has(key) ? map.get(key)! : null;
+    },
+    key(index: number) {
+      return Array.from(map.keys())[index] ?? null;
+    },
+    removeItem(key: string) {
+      map.delete(key);
+    },
+    setItem(key: string, value: string) {
+      map.set(key, String(value));
+    },
+  } as Storage;
+}
+
+Deno.test("prefs_sync: local UI settings, round-trip, and legacy font-size migration", () => {
+  const originalDescriptor = Object.getOwnPropertyDescriptor(
+    globalThis,
+    "localStorage",
+  );
+  const originalLocalStorage = (globalThis as { localStorage?: Storage })
+    .localStorage;
+  Object.defineProperty(globalThis, "localStorage", {
+    value: makeMemoryStorage(),
+    configurable: true,
+    writable: true,
+  });
+
+  try {
+    // 1. sanitizeUiSettings defaults and accepted values.
+    assertEquals(sanitizeUiSettings(null), {
+      libraryView: "list",
+      defaultSort: "last_read",
+    });
+    assertEquals(sanitizeUiSettings({ libraryView: "grid" }), {
+      libraryView: "grid",
+      defaultSort: "last_read",
+    });
+    assertEquals(
+      sanitizeUiSettings({ libraryView: "unknown", defaultSort: "title" }),
+      { libraryView: "list", defaultSort: "title" },
+    );
+    for (const sort of ["last_read", "updated", "added", "title"]) {
+      assertEquals(
+        sanitizeUiSettings({ libraryView: "grid", defaultSort: sort }),
+        { libraryView: "grid", defaultSort: sort },
+      );
+    }
+    assertEquals(
+      sanitizeUiSettings({ libraryView: "grid", defaultSort: "bogus" }),
+      { libraryView: "grid", defaultSort: "last_read" },
+    );
+
+    // 2. read/write round-trip under UI_STORAGE_KEY.
+    assertEquals(UI_STORAGE_KEY, "novel:ui:v1");
+    assertEquals(readLocalUiSettings(), {
+      libraryView: "list",
+      defaultSort: "last_read",
+    });
+    const firstSaved = writeLocalUiSettings({ libraryView: "grid" });
+    assertEquals(firstSaved, { libraryView: "grid", defaultSort: "last_read" });
+    assertEquals(
+      JSON.parse(globalThis.localStorage.getItem(UI_STORAGE_KEY)!),
+      { libraryView: "grid", defaultSort: "last_read" },
+    );
+    // Partial writes merge with the existing local value.
+    const secondSaved = writeLocalUiSettings({ defaultSort: "updated" });
+    assertEquals(secondSaved, {
+      libraryView: "grid",
+      defaultSort: "updated",
+    });
+    assertEquals(readLocalUiSettings(), {
+      libraryView: "grid",
+      defaultSort: "updated",
+    });
+    // Malformed stored data falls back to defaults.
+    globalThis.localStorage.setItem(UI_STORAGE_KEY, "{not-json");
+    assertEquals(readLocalUiSettings(), {
+      libraryView: "list",
+      defaultSort: "last_read",
+    });
+
+    // 3. Legacy device font size folds into readerPrefs and deletes legacy key.
+    assertEquals(PREFS_STORAGE_KEY, "novel:prefs:v1");
+    assertEquals(
+      DEVICE_FONT_SIZE_STORAGE_KEY,
+      "novel:device:fontSize:v1",
+    );
+    const basePrefs = structuredClone(DEFAULT_READER_PREFS);
+    writeLocalPrefs(basePrefs, 1234);
+    globalThis.localStorage.setItem(DEVICE_FONT_SIZE_STORAGE_KEY, "24");
+    const migrated = migrateLegacyDeviceFontSize(readLocalPrefs());
+    assertEquals(migrated.readerPrefs.fontSize, 24);
+    assertEquals(migrated.readerPrefsUpdatedAt, 1234);
+    assertEquals(
+      globalThis.localStorage.getItem(DEVICE_FONT_SIZE_STORAGE_KEY),
+      null,
+      "legacy font size key removed",
+    );
+    const storedRaw = JSON.parse(
+      globalThis.localStorage.getItem(PREFS_STORAGE_KEY)!,
+    );
+    assertEquals(storedRaw.readerPrefs.fontSize, 24, "persisted wrapped format");
+    assertEquals(storedRaw.readerPrefsUpdatedAt, 1234);
+
+    // No legacy key: snapshot is returned unchanged.
+    const unchanged = migrateLegacyDeviceFontSize(readLocalPrefs());
+    assertEquals(unchanged, migrated);
+
+    // Out-of-range legacy value is ignored and key is left untouched.
+    globalThis.localStorage.setItem(DEVICE_FONT_SIZE_STORAGE_KEY, "99");
+    const before = readLocalPrefs();
+    const after = migrateLegacyDeviceFontSize(before);
+    assertEquals(after, before);
+  } finally {
+    if (originalDescriptor) {
+      Object.defineProperty(globalThis, "localStorage", originalDescriptor);
+    } else if (originalLocalStorage === undefined) {
+      delete (globalThis as { localStorage?: Storage }).localStorage;
+    } else {
+      Object.defineProperty(globalThis, "localStorage", {
+        value: originalLocalStorage,
+        configurable: true,
+        writable: true,
+      });
+    }
+  }
 });
 
 // Keep type imports used in strict Deno type-checking of this test file.

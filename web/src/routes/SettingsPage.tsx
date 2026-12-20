@@ -16,6 +16,7 @@ import {
   type UiSettings,
 } from "@shared/prefs.ts";
 import { api } from "../lib/api_client.ts";
+import { readLocalUiSettings } from "../lib/prefs_sync.ts";
 import { RemoteFoldersSyncPanel } from "../components/sync/RemoteFoldersSyncPanel.tsx";
 import { useLibraryStore } from "../stores/library.ts";
 import { usePrefs } from "../stores/prefs.ts";
@@ -91,14 +92,14 @@ export function SettingsPage() {
   const [syncSaved, setSyncSaved] = createSignal(false);
   const [syncError, setSyncError] = createSignal<string | null>(null);
 
-  // Section 3: UI defaults
+  // Section 3: local UI defaults
+  const initialUi = readLocalUiSettings();
   const [defaultLibraryView, setDefaultLibraryView] = createSignal<
     UiSettings["libraryView"]
-  >("list");
+  >(initialUi.libraryView);
   const [defaultSort, setDefaultSort] = createSignal<UiSettings["defaultSort"]>(
-    "last_read",
+    initialUi.defaultSort,
   );
-  const [savingUi, setSavingUi] = createSignal(false);
   const [uiSaved, setUiSaved] = createSignal(false);
   const [uiError, setUiError] = createSignal<string | null>(null);
 
@@ -186,7 +187,6 @@ export function SettingsPage() {
     if (settingsRes.status === "fulfilled") {
       setSettings(settingsRes.value);
       applySyncForm(settingsRes.value.sync);
-      applyUiForm(settingsRes.value.ui);
     }
     if (systemRes.status === "fulfilled") {
       setSystemInfo(systemRes.value);
@@ -290,25 +290,18 @@ export function SettingsPage() {
     }
   }
 
-  async function saveUiSettings(): Promise<void> {
-    if (savingUi()) return;
-    setSavingUi(true);
+  function saveUiSettings(): void {
     setUiSaved(false);
     setUiError(null);
     try {
-      const updated = await api.putSettings({
-        ui: {
-          libraryView: defaultLibraryView(),
-          defaultSort: defaultSort(),
-        },
+      const saved = library.saveUiDefaults({
+        libraryView: defaultLibraryView(),
+        defaultSort: defaultSort(),
       });
-      setSettings(updated);
-      applyUiForm(updated.ui);
+      applyUiForm(saved);
       setUiSaved(true);
     } catch (err) {
       setUiError(errorMessage(err));
-    } finally {
-      setSavingUi(false);
     }
   }
 
@@ -756,6 +749,9 @@ export function SettingsPage() {
         <h2 class="editorial-title text-[18px] font-medium text-[var(--ink-primary)]">
           主题与书库默认视图
         </h2>
+        <p class="mt-1 text-[11px] text-[var(--ink-muted)]">
+          主题、阅读排版与书库默认视图仅保存在当前浏览器的本地存储（localStorage），各客户端独立生效。
+        </p>
 
         <div class="mt-4 grid grid-cols-3 gap-2 sm:grid-cols-6">
           <For each={THEME_ORDER}>
@@ -862,14 +858,15 @@ export function SettingsPage() {
           </label>
           <button
             type="button"
-            onClick={() => void saveUiSettings()}
-            disabled={savingUi()}
-            class="h-8 bg-[var(--ink-primary)] px-3.5 text-[12px] text-[var(--bg-canvas)] transition-opacity hover:opacity-85 disabled:opacity-50"
+            onClick={() => saveUiSettings()}
+            class="h-8 bg-[var(--ink-primary)] px-3.5 text-[12px] text-[var(--bg-canvas)] transition-opacity hover:opacity-85"
           >
-            {savingUi() ? "保存中…" : "保存默认视图"}
+            保存默认视图
           </button>
           <Show when={uiSaved()}>
-            <span class="text-[11px] text-[var(--ink-secondary)]">已保存</span>
+            <span class="text-[11px] text-[var(--ink-secondary)]">
+              已保存到本设备
+            </span>
           </Show>
           <Show when={uiError()}>
             {(message) => (

@@ -16,7 +16,6 @@ import {
   onCleanup,
   onMount,
 } from "solid-js";
-import { api } from "../lib/api_client.ts";
 import { bindHotkeys } from "../lib/hotkeys.ts";
 import { useLibraryStore } from "../stores/library.ts";
 import { useSyncStore } from "../stores/sync.ts";
@@ -44,8 +43,6 @@ const SORT_OPTIONS = [
   { value: "added", label: "添加时间" },
   { value: "title", label: "书名" },
 ] as const;
-
-let uiDefaultsApplied = false;
 
 function errorMessage(err: unknown): string {
   if (err instanceof Error && err.message) return err.message;
@@ -211,31 +208,7 @@ export function LibraryPage() {
   });
 
   onMount(() => {
-    void (async () => {
-      if (!uiDefaultsApplied) {
-        uiDefaultsApplied = true;
-        try {
-          const settings = await api.getSettings();
-          const ui = settings?.ui;
-          if (ui) {
-            if (ui.libraryView === "list" || ui.libraryView === "grid") {
-              library.setViewMode(ui.libraryView);
-            }
-            if (
-              ui.defaultSort === "last_read" ||
-              ui.defaultSort === "updated" ||
-              ui.defaultSort === "added" ||
-              ui.defaultSort === "title"
-            ) {
-              library.setSort(ui.defaultSort);
-            }
-          }
-        } catch {
-          // Keep store defaults when settings cannot be loaded.
-        }
-      }
-      await library.fetchBooks();
-    })();
+    void library.fetchBooks();
 
     unbindHotkeys = bindHotkeys({
       "/": (event) => {

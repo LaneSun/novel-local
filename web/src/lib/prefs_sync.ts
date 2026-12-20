@@ -1,18 +1,22 @@
 // Local device persistence + zero-flash theme application.
 // Storage keys MUST match web/public/theme-init.js:
 //   - "novel:prefs:v1"          -> { readerPrefs, readerPrefsUpdatedAt }
-//   - "novel:device:fontSize:v1" -> optional local-only font size override (14..28)
+//   - "novel:device:fontSize:v1" -> legacy local-only font size override (14..28)
+//   - "novel:ui:v1"             -> client-only library UI defaults
 
 import {
   DEFAULT_READER_PREFS,
+  DEFAULT_UI_SETTINGS,
   sanitizeReaderPreferences,
   THEME_PALETTES,
   type ReaderPreferences,
   type ThemeId,
+  type UiSettings,
 } from "@shared/prefs.ts";
 
 export const PREFS_STORAGE_KEY = "novel:prefs:v1";
 export const DEVICE_FONT_SIZE_STORAGE_KEY = "novel:device:fontSize:v1";
+export const UI_STORAGE_KEY = "novel:ui:v1";
 
 export const FONT_SIZE_MIN = 14;
 export const FONT_SIZE_MAX = 28;
@@ -92,6 +96,83 @@ export function writeLocalPrefs(
     storage.setItem(PREFS_STORAGE_KEY, JSON.stringify(payload));
   } catch {
     // Storage might be full or disabled (private mode); in-memory state still works.
+  }
+}
+
+export function sanitizeUiSettings(input: unknown): UiSettings {
+  const raw = (input && typeof input === "object" ? input : {}) as Partial<
+    UiSettings
+  >;
+  return {
+    libraryView: raw.libraryView === "grid" ? "grid" : "list",
+    defaultSort:
+      raw.defaultSort === "updated" ||
+        raw.defaultSort === "added" ||
+        raw.defaultSort === "title"
+        ? raw.defaultSort
+        : "last_read",
+  };
+}
+
+export function readLocalUiSettings(): UiSettings {
+  const storage = getStorage();
+  if (!storage) return { ...DEFAULT_UI_SETTINGS };
+  try {
+    const raw = storage.getItem(UI_STORAGE_KEY);
+    if (!raw) return { ...DEFAULT_UI_SETTINGS };
+    return sanitizeUiSettings(JSON.parse(raw));
+  } catch {
+    return { ...DEFAULT_UI_SETTINGS };
+  }
+}
+
+export function writeLocalUiSettings(
+  ui: Partial<UiSettings>,
+): UiSettings {
+  const next = sanitizeUiSettings({
+    ...readLocalUiSettings(),
+    ...ui,
+  });
+  const storage = getStorage();
+  if (storage) {
+    try {
+      storage.setItem(UI_STORAGE_KEY, JSON.stringify(next));
+    } catch {
+      // Storage might be full or disabled (private mode); in-memory state still works.
+    }
+  }
+  return next;
+}
+
+export function migrateLegacyDeviceFontSize(
+  snapshot: LocalPrefsSnapshot,
+): LocalPrefsSnapshot {
+  const storage = getStorage();
+  if (!storage) return snapshot;
+  try {
+    const raw = storage.getItem(DEVICE_FONT_SIZE_STORAGE_KEY);
+    if (raw === null || raw === "") return snapshot;
+    const parsed = Number(raw);
+    if (
+      !Number.isFinite(parsed) ||
+      parsed < FONT_SIZE_MIN ||
+      parsed > FONT_SIZE_MAX
+    ) {
+      return snapshot;
+    }
+    const override = clampFontSize(parsed);
+    const updated: LocalPrefsSnapshot = {
+      readerPrefs: {
+        ...snapshot.readerPrefs,
+        fontSize: override,
+      },
+      readerPrefsUpdatedAt: snapshot.readerPrefsUpdatedAt,
+    };
+    writeLocalPrefs(updated.readerPrefs, updated.readerPrefsUpdatedAt);
+    storage.removeItem(DEVICE_FONT_SIZE_STORAGE_KEY);
+    return updated;
+  } catch {
+    return snapshot;
   }
 }
 

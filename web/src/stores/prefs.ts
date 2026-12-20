@@ -1,10 +1,7 @@
-// Reactive reader-preferences store with offline-first localStorage persistence,
-// debounced LWW sync to /api/prefs, local-only device font size override,
-// and custom font list hydration.
+// Reactive reader-preferences store with local-only localStorage persistence,
+// zero-flash theme application, cross-tab sync, and custom font list hydration.
 
 import {
-  createMemo,
-  createRoot,
   createSignal,
   type Accessor,
 } from "solid-js";
@@ -20,9 +17,9 @@ import {
 import { api } from "../lib/api_client.ts";
 import {
   applyDocumentTheme,
-  readDeviceFontSizeOverride,
+  migrateLegacyDeviceFontSize,
+  PREFS_STORAGE_KEY,
   readLocalPrefs,
-  writeDeviceFontSizeOverride,
   writeLocalPrefs,
 } from "../lib/prefs_sync.ts";
 
@@ -30,9 +27,7 @@ export type ReaderPrefsPatch =
   & Partial<Omit<ReaderPreferences, "translation">>
   & { translation?: Partial<TranslationDisplayPrefs> };
 
-const SAVE_DEBOUNCE_MS = 400;
-
-const initialLocal = readLocalPrefs();
+const initialLocal = migrateLegacyDeviceFontSize(readLocalPrefs());
 
 const [prefs, setPrefsSignal] = createSignal<ReaderPreferences>(
   initialLocal.readerPrefs,
@@ -40,9 +35,6 @@ const [prefs, setPrefsSignal] = createSignal<ReaderPreferences>(
 const [prefsUpdatedAt, setPrefsUpdatedAt] = createSignal<number>(
   initialLocal.readerPrefsUpdatedAt,
 );
-const [deviceFontSizeOverride, setDeviceFontSizeOverrideSignal] = createSignal<
-  number | null
->(readDeviceFontSizeOverride());
 const [fonts, setFonts] = createSignal<FontInfo[]>([]);
 const [skippedFonts, setSkippedFonts] = createSignal<SkippedFontInfo[]>([]);
 const [loading, setLoading] = createSignal<boolean>(false);
@@ -50,19 +42,8 @@ const [loading, setLoading] = createSignal<boolean>(false);
 // Apply the persisted theme immediately (theme-init.js already ran, keep in sync).
 applyDocumentTheme(initialLocal.readerPrefs);
 
-const effectivePrefs: Accessor<ReaderPreferences> = createRoot(() =>
-  createMemo<ReaderPreferences>(() => {
-    const base = prefs();
-    const override = deviceFontSizeOverride();
-    if (override === null) return base;
-    return { ...base, fontSize: override };
-  })
-);
-
-let saveTimer: ReturnType<typeof setTimeout> | null = null;
-let pendingPut: { readerPrefs: ReaderPreferences; readerPrefsUpdatedAt: number } | null =
-  null;
-let saveSeq = 0;
+// All reader/theme preferences are client-only; effectivePrefs mirrors the local store.
+const effectivePrefs: Accessor<ReaderPreferences> = prefs;
 
 function stripUndefined<T extends object>(value: T): Partial<T> {
   const out: Partial<T> = {};
@@ -74,50 +55,15 @@ function stripUndefined<T extends object>(value: T): Partial<T> {
   return out;
 }
 
-function applyRemotePrefs(remote: ReaderPreferences, updatedAt: number): void {
-  const sanitized = sanitizeReaderPreferences(remote);
-  if (saveTimer !== null) {
-    clearTimeout(saveTimer);
-    saveTimer = null;
-  }
-  pendingPut = null;
-  saveSeq++;
-  setPrefsSignal(sanitized);
-  setPrefsUpdatedAt(updatedAt);
-  writeLocalPrefs(sanitized, updatedAt);
-  applyDocumentTheme(sanitized);
-}
-
-function flushSave(): void {
-  saveTimer = null;
-  const body = pendingPut;
-  pendingPut = null;
-  if (!body) return;
-  const seq = ++saveSeq;
-  api.putPrefs(body).then((res) => {
-    if (seq !== saveSeq) return;
-    if (
-      res &&
-      typeof res.readerPrefsUpdatedAt === "number" &&
-      res.readerPrefsUpdatedAt > body.readerPrefsUpdatedAt &&
-      pendingPut === null &&
-      prefsUpdatedAt() === body.readerPrefsUpdatedAt
-    ) {
-      // Another device won LWW: adopt the newer server preferences.
-      applyRemotePrefs(res.readerPrefs, res.readerPrefsUpdatedAt);
-    }
-  }).catch(() => {
-    // Offline / server error: keep local state; next hydrate will reconcile.
+// Keep multiple tabs in the same browser in sync without any server calls.
+if (typeof window !== "undefined") {
+  window.addEventListener("storage", (event) => {
+    if (event.key !== null && event.key !== PREFS_STORAGE_KEY) return;
+    const local = readLocalPrefs();
+    setPrefsSignal(local.readerPrefs);
+    setPrefsUpdatedAt(local.readerPrefsUpdatedAt);
+    applyDocumentTheme(local.readerPrefs);
   });
-}
-
-function scheduleSave(
-  next: ReaderPreferences,
-  updatedAt: number,
-): void {
-  pendingPut = { readerPrefs: next, readerPrefsUpdatedAt: updatedAt };
-  if (saveTimer !== null) clearTimeout(saveTimer);
-  saveTimer = setTimeout(flushSave, SAVE_DEBOUNCE_MS);
 }
 
 function updatePrefs(
@@ -152,7 +98,6 @@ function updatePrefs(
   setPrefsUpdatedAt(updatedAt);
   writeLocalPrefs(merged, updatedAt);
   applyDocumentTheme(merged);
-  scheduleSave(merged, updatedAt);
   return merged;
 }
 
@@ -176,11 +121,6 @@ function updateTranslation(
   return updatePrefs({ translation: patchOrPreset });
 }
 
-function setDeviceFontSizeOverride(size: number | null): void {
-  writeDeviceFontSizeOverride(size);
-  setDeviceFontSizeOverrideSignal(readDeviceFontSizeOverride());
-}
-
 async function refreshFonts(): Promise<void> {
   const res: FontsListResponse = await api.listFonts();
   setFonts(Array.isArray(res.fonts) ? res.fonts : []);
@@ -190,49 +130,15 @@ async function refreshFonts(): Promise<void> {
 async function hydrateFromServer(): Promise<void> {
   setLoading(true);
   try {
-    const [prefsResult, fontsResult] = await Promise.allSettled([
-      api.getPrefs(),
-      api.listFonts(),
-    ]);
-
-    if (fontsResult.status === "fulfilled") {
-      const fontsRes = fontsResult.value;
-      setFonts(Array.isArray(fontsRes.fonts) ? fontsRes.fonts : []);
-      setSkippedFonts(
-        Array.isArray(fontsRes.skipped) ? fontsRes.skipped : [],
-      );
-    }
-
-    if (prefsResult.status === "fulfilled") {
-      const server = prefsResult.value;
-      const localTs = prefsUpdatedAt();
-      const serverTs = typeof server.readerPrefsUpdatedAt === "number"
-        ? server.readerPrefsUpdatedAt
-        : 0;
-      if (serverTs > localTs) {
-        applyRemotePrefs(server.readerPrefs, serverTs);
-      } else if (localTs > serverTs) {
-        const body = { readerPrefs: prefs(), readerPrefsUpdatedAt: localTs };
-        try {
-          const pushed = await api.putPrefs(body);
-          if (
-            pushed &&
-            typeof pushed.readerPrefsUpdatedAt === "number" &&
-            pushed.readerPrefsUpdatedAt > localTs &&
-            prefsUpdatedAt() === localTs
-          ) {
-            applyRemotePrefs(pushed.readerPrefs, pushed.readerPrefsUpdatedAt);
-          }
-        } catch {
-          // Keep local prefs; they remain persisted in localStorage.
-        }
-      } else {
-        applyDocumentTheme(prefs());
-      }
-    } else {
-      applyDocumentTheme(prefs());
-    }
+    const fontsRes = await api.listFonts();
+    setFonts(Array.isArray(fontsRes.fonts) ? fontsRes.fonts : []);
+    setSkippedFonts(
+      Array.isArray(fontsRes.skipped) ? fontsRes.skipped : [],
+    );
+  } catch {
+    // Offline / server error: keep local fonts list; preferences stay local.
   } finally {
+    applyDocumentTheme(prefs());
     setLoading(false);
   }
 }
@@ -240,13 +146,11 @@ async function hydrateFromServer(): Promise<void> {
 const prefsStore = {
   prefs,
   effectivePrefs,
-  deviceFontSizeOverride,
   fonts,
   skippedFonts,
   loading,
   updatePrefs,
   updateTranslation,
-  setDeviceFontSizeOverride,
   refreshFonts,
   hydrateFromServer,
 };

@@ -7,7 +7,13 @@ import type {
   BookSummaryDto,
 } from "@shared/api.ts";
 import type { FolderDefinition } from "@shared/models.ts";
+import type { UiSettings } from "@shared/prefs.ts";
 import { api, ApiClientError } from "../lib/api_client.ts";
+import {
+  readLocalUiSettings,
+  UI_STORAGE_KEY,
+  writeLocalUiSettings,
+} from "../lib/prefs_sync.ts";
 import { useSyncStore } from "./sync.ts";
 
 export type LibraryViewMode = "list" | "grid";
@@ -29,8 +35,11 @@ const [query, setQuerySignal] = createSignal<string>("");
 const [kind, setKindSignal] = createSignal<string>("");
 const [folderId, setFolderIdSignal] = createSignal<string | null>(null);
 const [translation, setTranslationSignal] = createSignal<string>("");
-const [sort, setSortSignal] = createSignal<string>("last_read");
-const [viewMode, setViewModeSignal] = createSignal<LibraryViewMode>("list");
+const initialUi = readLocalUiSettings();
+const [sort, setSortSignal] = createSignal<string>(initialUi.defaultSort);
+const [viewMode, setViewModeSignal] = createSignal<LibraryViewMode>(
+  initialUi.libraryView,
+);
 
 const [importModalOpen, setImportModalOpen] = createSignal<boolean>(false);
 const [pendingImportFile, setPendingImportFile] = createSignal<File | null>(
@@ -225,6 +234,27 @@ function toggleViewMode(): void {
   setViewModeSignal(viewMode() === "list" ? "grid" : "list");
 }
 
+function saveUiDefaults(next: Partial<UiSettings>): UiSettings {
+  const saved = writeLocalUiSettings(next);
+  setViewModeSignal(saved.libraryView);
+  if (saved.defaultSort !== sort()) {
+    setSort(saved.defaultSort);
+  }
+  return saved;
+}
+
+// Keep library UI defaults in sync across tabs of the same browser.
+if (typeof window !== "undefined") {
+  window.addEventListener("storage", (event) => {
+    if (event.key !== null && event.key !== UI_STORAGE_KEY) return;
+    const ui = readLocalUiSettings();
+    setViewModeSignal(ui.libraryView);
+    if (ui.defaultSort !== sort()) {
+      setSort(ui.defaultSort);
+    }
+  });
+}
+
 async function createFolder(title: string): Promise<FolderDefinition> {
   const cleaned = title.trim();
   if (!cleaned) throw new Error("标签名称不能为空");
@@ -339,6 +369,7 @@ const libraryStore = {
   setSort,
   setViewMode,
   toggleViewMode,
+  saveUiDefaults,
   fetchBooks,
   loadMore,
   refresh,
